@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.54.0 (2026-12-02)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Features
+* feat: one-command dev setup for any editor, agent or worktree by @a6kme in https://github.com/dograh-hq/dograh/pull/1054
+* feat: customizable pre-call fetch request (method, headers, JSON body) by @a6kme in https://github.com/dograh-hq/dograh/pull/1069
+* feat: expose EOT controls only for direct Deepgram Flux models by @krish-ardeshna in https://github.com/dograh-hq/dograh/pull/762
+### Bug Fixes
+* fix(ui): improve Dograh service-key onboarding and navigation by @a6kme in https://github.com/dograh-hq/dograh/pull/1056
+* fix(ui): use the organization calendar day in Daily Reports by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1066
+* fix(dev): follow logs across service restarts by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1064
+* fix: let workflow run details recover from request failures by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1037
+* fix(openai): apply the configured TTS voice and STT language by @Rehansanjay in https://github.com/dograh-hq/dograh/pull/1068
+* fix: keep Daily Reports aligned with the selected filters by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1048
+* fix: preserve an accepted pause when campaign source sync finishes by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1043
+* fix: reject impossible campaign schedule times by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1053
+* fix: preserve zero retries in campaign forms by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1051
+* fix: preserve disposition labels in Daily Reports and CSV by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1049
+* fix: match historical runs against displayed token usage by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1045
+* fix: exclude unmeasured call durations from daily report buckets by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1029
+* fix: keep per-node QA history in call order across revisits by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1033
+* fix: preserve prose-wrapped JSON arrays in LLM responses by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1027
+* fix: serialize redial creation for a completed campaign by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1039
+* fix: recognize campaign CSV headers after a UTF-8 BOM by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1035
+* fix: keep Campaign Runs on the latest selected page and filters by @DivyamTalwar in https://github.com/dograh-hq/dograh/pull/1031
+* fix(api): pin cryptography<51 so browser calls connect by @a6kme in https://github.com/dograh-hq/dograh/pull/1070
+* fix(config): replace retired Vertex realtime default with gemini-3.8-live by @pcbeingused33 in https://github.com/dograh-hq/dograh/pull/1004
+* fix: unstick campaign batches (queued_run_id index, capacity-sized claims, bounded cleanup) by @a6kme in https://github.com/dograh-hq/dograh/pull/1072
+* fix: update retired Groq model default by @Apeksha9389 in https://github.com/dograh-hq/dograh/pull/1020
+### Documentation
+* docs: fix relative links that 404 and redirect moved pages by @mintlify[bot] in https://github.com/dograh-hq/dograh/pull/1067
+### Other Changes
+* Bump Pipecat to v1.17.0 and adapt service contracts by @a6kme in https://github.com/dograh-hq/dograh/pull/1058
+* security: bump python-multipart, msgpack, fastmcp and langgraph to patched versions by @mack-alexander in https://github.com/dograh-hq/dograh/pull/1073
+
+## New Contributors
+* @mintlify[bot] made their first contribution in https://github.com/dograh-hq/dograh/pull/1067
+* @DivyamTalwar made their first contribution in https://github.com/dograh-hq/dograh/pull/1066
+* @Rehansanjay made their first contribution in https://github.com/dograh-hq/dograh/pull/1068
+* @krish-ardeshna made their first contribution in https://github.com/dograh-hq/dograh/pull/762
+* @Apeksha9389 made their first contribution in https://github.com/dograh-hq/dograh/pull/1020
+* @mack-alexander made their first contribution in https://github.com/dograh-hq/dograh/pull/1073
+
+**Full Changelog**: https://github.com/dograh-hq/dograh/compare/dograh-v1.53.0...dograh-v1.54.0
+
 ## 1.53.0 (2026-11-30)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
