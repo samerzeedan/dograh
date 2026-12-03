@@ -10,7 +10,7 @@ import {
     RotateCcw,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { useState, useTransition } from 'react';
+import { useRef, useState, useTransition } from 'react';
 import { toast } from 'sonner';
 
 import {
@@ -71,8 +71,13 @@ export function WorkflowTable({
     const [isPending, startTransition] = useTransition();
     const [loadingWorkflowId, setLoadingWorkflowId] = useState<number | null>(null);
     const [movingWorkflowId, setMovingWorkflowId] = useState<number | null>(null);
+    const openingWorkflowId = useRef<number | null>(null);
 
     const handleEdit = (id: number) => {
+        // The editor route is heavy in dev. Repeated clicks each start another
+        // document request and they pile up as pending navigations.
+        if (openingWorkflowId.current === id) return;
+        openingWorkflowId.current = id;
         router.push(`/workflow/${id}`);
     };
 

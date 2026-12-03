@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 from typing import Optional
 
 import aiohttp
@@ -9,9 +10,15 @@ from loguru import logger
 
 from api.constants import CLOUDFLARED_METRICS_URL
 
+# A missing cloudflared host fails DNS in about 3 seconds. /health calls this
+# on every UI navigation, so remember the failure instead of paying it again.
+_LOOKUP_BACKOFF_SECONDS = 60.0
+
 
 class TunnelURLProvider:
     """Provider for getting tunnel URLs from cloudflared service."""
+
+    _skip_until = 0.0
 
     @classmethod
     async def get_tunnel_urls(cls) -> tuple[str, str]:
@@ -24,15 +31,22 @@ class TunnelURLProvider:
         Raises:
             ValueError: If no tunnel URL can be determined
         """
+        if not CLOUDFLARED_METRICS_URL or time.monotonic() < cls._skip_until:
+            raise ValueError(
+                "No tunnel URL available. Please set BACKEND_API_ENDPOINT environment "
+                "variable or ensure cloudflared service is running."
+            )
 
         try:
             # Try to get URL from cloudflared metrics
             urls = await cls._get_cloudflared_urls()
             if urls:
+                cls._skip_until = 0.0
                 return urls
         except Exception as e:
             logger.warning(f"Failed to get tunnel URL from cloudflared: {e}")
 
+        cls._skip_until = time.monotonic() + _LOOKUP_BACKOFF_SECONDS
         raise ValueError(
             "No tunnel URL available. Please set BACKEND_API_ENDPOINT environment "
             "variable or ensure cloudflared service is running."

@@ -9,7 +9,8 @@ has to happen here — before a peer connection or a concurrency slot is taken.
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from api.routes.webrtc_signaling import SignalingManager
+from api.routes.webrtc_signaling import SignalingManager, SignalingSession
+from api.schemas.webrtc_signaling import OfferPayload
 
 _OFFER = {"pc_id": "PC-abc123", "sdp": "v=0\r\n", "type": "offer"}
 _USER = SimpleNamespace(id=8267, provider_id="user_x")
@@ -65,13 +66,15 @@ async def _offer(
         )
         await manager._handle_offer(
             ws,
-            dict(_OFFER),
-            10124,
-            630140,
-            _USER,
-            organization_id=1,
-            connection_key="10124:630140:8267:1",
-            enforce_call_concurrency=enforce_call_concurrency,
+            OfferPayload(**_OFFER),
+            SignalingSession(
+                workflow_id=10124,
+                workflow_run_id=630140,
+                user=_USER,
+                organization_id=1,
+                connection_key="10124:630140:8267:1",
+                enforce_call_concurrency=enforce_call_concurrency,
+            ),
         )
     return pc_cls
 

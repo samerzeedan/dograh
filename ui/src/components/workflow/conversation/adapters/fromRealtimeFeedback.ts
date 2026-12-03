@@ -23,6 +23,55 @@ export function isLlmTtfb(kind: TtfbKind | undefined) {
     return (kind ?? "llm") === "llm";
 }
 
+function openBotTextIndex(messages: RealtimeFeedbackMessage[]) {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (message.type === "ttfb-metric") {
+            continue;
+        }
+        if (message.type === "bot-text" && !message.final) {
+            return index;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+export function appendLiveBotText(
+    messages: RealtimeFeedbackMessage[],
+    message: RealtimeFeedbackMessage,
+) {
+    const index = openBotTextIndex(messages);
+    if (index < 0) {
+        return [...messages, message];
+    }
+
+    const open = messages[index];
+    const merged = messages.filter(
+        (item, itemIndex) => !(itemIndex > index && item.type === "ttfb-metric"),
+    );
+    const mergedIndex = merged.indexOf(open);
+    const updated = [...merged];
+    updated[mergedIndex] = { ...open, text: `${open.text} ${message.text}` };
+    return updated;
+}
+
+export function appendLiveLlmTtfb(
+    messages: RealtimeFeedbackMessage[],
+    message: RealtimeFeedbackMessage,
+) {
+    if (messages.some((item) => item.type === "bot-text" && !item.final)) {
+        return messages;
+    }
+    return [...messages, message];
+}
+
+export function finalizeOpenBotBubbles(messages: RealtimeFeedbackMessage[]) {
+    return messages.map((message) =>
+        message.type === "bot-text" && !message.final ? { ...message, final: true } : message,
+    );
+}
+
 function liveFeedbackItem(message: RealtimeFeedbackMessage, reasoningDurationMs?: number): ConversationItem | null {
     if (message.type === "ttfb-metric") {
         return null;

@@ -2744,6 +2744,10 @@ export type HealthResponse = {
      */
     force_turn_relay: boolean;
     /**
+     * Stun Server Url
+     */
+    stun_server_url?: string | null;
+    /**
      * Signup Enabled
      */
     signup_enabled: boolean;

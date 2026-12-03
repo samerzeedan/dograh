@@ -3,7 +3,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from api.routes.webrtc_signaling import SignalingManager
+from api.routes.webrtc_signaling import SignalingManager, SignalingSession
+from api.schemas.webrtc_signaling import OfferPayload
 from api.services.call_concurrency import CallConcurrencyLimitError
 
 
@@ -20,12 +21,8 @@ class _FakePeerConnection:
         return {"sdp": "v=0\r\n", "type": "answer", "pc_id": "pc-1"}
 
 
-def _offer_payload(pc_id: str = "pc-1") -> dict:
-    return {
-        "pc_id": pc_id,
-        "sdp": "v=0\r\n",
-        "type": "offer",
-    }
+def _offer_payload(pc_id: str = "pc-1") -> OfferPayload:
+    return OfferPayload(pc_id=pc_id, sdp="v=0\r\n", type="offer")
 
 
 @pytest.mark.asyncio
@@ -63,13 +60,15 @@ async def test_public_embed_offer_rejects_when_org_concurrency_limit_reached():
         await manager._handle_offer(
             ws,
             _offer_payload(),
-            workflow_id=33,
-            workflow_run_id=501,
-            user=user,
-            organization_id=11,
-            connection_key="conn-1",
-            enforce_call_concurrency=True,
-            call_concurrency_source="public_embed",
+            SignalingSession(
+                workflow_id=33,
+                workflow_run_id=501,
+                user=user,
+                organization_id=11,
+                connection_key="conn-1",
+                enforce_call_concurrency=True,
+                call_concurrency_source="public_embed",
+            ),
         )
 
     ws.send_json.assert_awaited_once_with(
@@ -110,13 +109,15 @@ async def test_public_embed_renegotiation_does_not_acquire_another_slot():
         await manager._handle_offer(
             ws,
             _offer_payload(),
-            workflow_id=33,
-            workflow_run_id=501,
-            user=user,
-            organization_id=11,
-            connection_key=connection_key,
-            enforce_call_concurrency=True,
-            call_concurrency_source="public_embed",
+            SignalingSession(
+                workflow_id=33,
+                workflow_run_id=501,
+                user=user,
+                organization_id=11,
+                connection_key=connection_key,
+                enforce_call_concurrency=True,
+                call_concurrency_source="public_embed",
+            ),
         )
 
     mock_concurrency.acquire_org_slot.assert_not_called()

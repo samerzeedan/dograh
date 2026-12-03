@@ -262,8 +262,14 @@ def _create_non_realtime_user_turn_stop_strategies(
     return [SpeechTimeoutUserTurnStopStrategy()]
 
 
-def _create_realtime_user_turn_config(provider: str, model: str | None = None):
-    """Return user turn strategies and optional local VAD for realtime providers."""
+def _create_realtime_user_turn_config(
+    provider: str, model: str | None = None, *, create_vad: bool = True
+):
+    """Return user turn strategies and optional local VAD for realtime providers.
+
+    When ``create_vad`` is False, callers that need Silero get ``True`` instead
+    of a constructed analyzer so they can load it off the event loop.
+    """
 
     if provider == ServiceProviders.OPENAI_REALTIME.value and model == "gpt-live-1":
         # Live keeps listening while speaking and handles barge-in itself.
@@ -290,13 +296,16 @@ def _create_realtime_user_turn_config(provider: str, model: str | None = None):
         )
 
     def local_vad_turn_config(*, enable_interruptions: bool):
+        strategies = UserTurnStrategies(
+            start=[
+                VADUserTurnStartStrategy(enable_interruptions=enable_interruptions)
+            ],
+            stop=[SpeechTimeoutUserTurnStopStrategy(wait_for_transcript=False)],
+        )
+        if not create_vad:
+            return strategies, True
         return (
-            UserTurnStrategies(
-                start=[
-                    VADUserTurnStartStrategy(enable_interruptions=enable_interruptions)
-                ],
-                stop=[SpeechTimeoutUserTurnStopStrategy(wait_for_transcript=False)],
-            ),
+            strategies,
             SileroVADAnalyzer(params=VADParams(stop_secs=0.2)),
         )
 
@@ -492,7 +501,7 @@ async def run_pipeline_smallwebrtc(
     workflow_id: int,
     workflow_run_id: int,
     user_id: int,
-    call_context_vars: dict = {},
+    call_context_vars: dict | None = None,
     user_provider_id: str | None = None,
     organization_id: int | None = None,
 ) -> None:
@@ -522,7 +531,7 @@ async def _run_pipeline_smallwebrtc_impl(
     workflow_id: int,
     workflow_run_id: int,
     user_id: int,
-    call_context_vars: dict = {},
+    call_context_vars: dict | None = None,
     user_provider_id: str | None = None,
     organization_id: int | None = None,
 ) -> None:
@@ -538,19 +547,22 @@ async def _run_pipeline_smallwebrtc_impl(
         else {"user_id": user_id}
     )
 
-    # Get workflow to extract all pipeline configurations.
-    workflow = await db_client.get_workflow(workflow_id, **workflow_scope)
+    # The workflow and the run are independent reads; fetch them together so
+    # call start-up does not pay two sequential DB round trips.
+    workflow, workflow_run = await asyncio.gather(
+        db_client.get_workflow(workflow_id, **workflow_scope),
+        db_client.get_workflow_run(workflow_run_id, **workflow_scope),
+    )
 
     # Set org context early so tasks created by the transport inherit it
     if workflow:
         set_current_org_id(workflow.organization_id)
 
-    ambient_noise_config = None
-    if workflow and workflow.workflow_configurations:
-        if "ambient_noise_configuration" in workflow.workflow_configurations:
-            ambient_noise_config = workflow.workflow_configurations[
-                "ambient_noise_configuration"
-            ]
+    ambient_noise_config = (
+        (workflow.workflow_configurations or {}).get("ambient_noise_configuration")
+        if workflow
+        else None
+    )
 
     # Create audio configuration for WebRTC
     audio_config = create_audio_config(WorkflowRunMode.SMALLWEBRTC.value)
@@ -562,7 +574,6 @@ async def _run_pipeline_smallwebrtc_impl(
         get_effective_ai_model_configuration_for_run,
     )
 
-    workflow_run = await db_client.get_workflow_run(workflow_run_id, **workflow_scope)
     if not workflow_run:
         raise HTTPException(status_code=404, detail="Workflow run not found")
     if workflow_run.workflow_id != workflow_id:
@@ -607,7 +618,7 @@ async def _run_pipeline(
     workflow_id: int,
     workflow_run_id: int,
     user_id: int,
-    call_context_vars: dict = {},
+    call_context_vars: dict | None = None,
     audio_config: AudioConfig = None,
     user_provider_id: str | None = None,
     workflow_run=None,
@@ -641,7 +652,7 @@ async def _run_pipeline_impl(
     workflow_id: int,
     workflow_run_id: int,
     user_id: int,
-    call_context_vars: dict = {},
+    call_context_vars: dict | None = None,
     audio_config: AudioConfig = None,
     user_provider_id: str | None = None,
     workflow_run=None,
@@ -811,28 +822,38 @@ async def _run_pipeline_impl(
     # (its LLM and TTS) is a visit-scoped stage, built once the pre-call fetch
     # has settled in `PipecatEngine.finalize_initial_agent`, so the fetch can
     # still choose those models. A realtime call's one service is call-owned.
+    # Background text-LLM build for realtime: Gemini warm must not wait on
+    # create_llm_service (~2s). Engine falls back to the realtime llm until
+    # this task finishes and we patch active_agent.
+    text_llm_task: asyncio.Task | None = None
+
     if is_realtime:
         llm = create_realtime_llm_service(user_config, audio_config)
         stt = None
-        # Realtime services don't implement run_inference, so create a
-        # separate text LLM for variable extraction and other out-of-band
-        # inference calls.
-        inference_llm = create_llm_service(
-            user_config,
-            correlation_id=mps_correlation_id,
-        )
-        # Extraction gets a separately tagged client only where it would be
-        # billed separately from the conversation.
-        variable_extraction_llm = (
-            create_llm_service(
+        inference_llm = None
+        variable_extraction_llm = None
+
+        async def _build_text_llms():
+            inference = await asyncio.to_thread(
+                create_llm_service,
                 user_config,
                 correlation_id=mps_correlation_id,
-                usage_context="variable_extraction",
             )
-            if needs_extraction_llm
-            and user_config.llm.provider == ServiceProviders.DOGRAH.value
-            else inference_llm
-        )
+            if (
+                needs_extraction_llm
+                and user_config.llm.provider == ServiceProviders.DOGRAH.value
+            ):
+                extraction = await asyncio.to_thread(
+                    create_llm_service,
+                    user_config,
+                    correlation_id=mps_correlation_id,
+                    usage_context="variable_extraction",
+                )
+            else:
+                extraction = inference
+            return inference, extraction
+
+        text_llm_task = asyncio.create_task(_build_text_llms())
         # llm_* refers to the side-channel text LLM (variable extraction,
         # voicemail detection); realtime_* is the speech-to-speech service.
         runtime_configuration = {
@@ -991,17 +1012,49 @@ async def _run_pipeline_impl(
     user_mute_strategies = _create_user_mute_strategies(engine, answer_supervisor)
     if answer_supervisor is None:
         engine.opening.input_gate = _create_opening_input_gate(start_node, audio_buffer)
-    user_vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
+
+    # Warm Gemini Live while Silero/pipeline setup continues when template vars
+    # do not depend on a pending pre-call fetch. set_node later reuses the same
+    # instruction without reconnecting.
+    if (
+        is_realtime
+        and pre_call_fetch_task is None
+        and start_node is not None
+        and llm is not None
+    ):
+        try:
+            from api.services.pipecat.realtime.gemini_live import (
+                DograhGeminiLiveLLMService,
+            )
+
+            if isinstance(llm, DograhGeminiLiveLLMService):
+                await engine._setup_llm_context(start_node)
+        except Exception:
+            logger.exception(
+                "Early Gemini warm connect failed; connection will start on set_node"
+            )
 
     # Configure turn strategies based on STT provider, model, and workflow configuration
     if is_realtime:
         uses_external_turns = False
         # Realtime services still need user-turn tracking even when the model
         # itself owns speech generation and interruption behavior.
-        user_turn_strategies, user_vad_analyzer = _create_realtime_user_turn_config(
-            user_config.realtime.provider, user_config.realtime.model
+        user_turn_strategies, needs_silero = _create_realtime_user_turn_config(
+            user_config.realtime.provider,
+            user_config.realtime.model,
+            create_vad=False,
+        )
+        # Load Silero off the event loop so Gemini's websocket handshake can
+        # progress during the first ONNX session build.
+        user_vad_analyzer = (
+            await asyncio.to_thread(
+                SileroVADAnalyzer, params=VADParams(stop_secs=0.2)
+            )
+            if needs_silero
+            else None
         )
     else:
+        user_vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
         # Provider turn endings stay authoritative even when a word threshold
         # controls when the caller can interrupt.
         uses_external_turns = stt_uses_external_turns(user_config)
@@ -1028,6 +1081,11 @@ async def _run_pipeline_impl(
             start=user_turn_start_strategies,
             stop=user_turn_stop_strategies,
         )
+
+    if text_llm_task is not None:
+        inference_llm, variable_extraction_llm = await text_llm_task
+        engine.active_agent.inference_llm = inference_llm
+        engine.active_agent.variable_extraction_llm = variable_extraction_llm
 
     user_turn_stop_timeout = _resolve_user_turn_stop_timeout(
         run_configs,

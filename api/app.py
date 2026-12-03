@@ -1,5 +1,14 @@
 """Set up logging before importing anything else"""
 
+import asyncio
+import sys
+
+# aiortc reads UDP through the event loop. Python's default Proactor loop on
+# Windows accepts the STUN checks (ICE completes) and then never delivers the
+# DTLS handshake, so the peer stays "connecting" and the call has no audio.
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
 import sentry_sdk
 
 from api.constants import (
@@ -57,6 +66,8 @@ mcp_app = mcp.http_app(path="/", stateless_http=True)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    loop = asyncio.get_running_loop()
+    logger.info(f"Event loop: {type(loop).__name__}")
     async with mcp_app.lifespan(app):
         # warmup arq pool
         await get_arq_redis()

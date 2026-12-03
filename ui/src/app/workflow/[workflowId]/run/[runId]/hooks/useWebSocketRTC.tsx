@@ -4,15 +4,24 @@ import { client } from "@/client/client.gen";
 import { getTurnCredentialsApiV1TurnCredentialsGet, validateUserConfigurationsApiV1UserConfigurationsUserValidateGet, validateWorkflowApiV1WorkflowWorkflowIdValidatePost } from "@/client/sdk.gen";
 import { TurnCredentialsResponse } from "@/client/types.gen";
 import { WorkflowValidationError } from "@/components/flow/types";
-import type { ConversationNodeTransitionItem, RealtimeFeedbackMessage as FeedbackMessage } from "@/components/workflow/conversation";
-import { isLlmTtfb } from "@/components/workflow/conversation/adapters/fromRealtimeFeedback";
+import type { ConversationNodeTransitionItem } from "@/components/workflow/conversation";
 import { useAppConfig } from "@/context/AppConfigContext";
 import { resolveBrowserBackendUrl } from '@/lib/apiClient';
 import { detailFromError } from '@/lib/apiError';
 import logger from '@/lib/logger';
+import { createUuid } from '@/lib/uuid';
 
-import { sdpFilterCodec } from "../utils";
+import { buildRtcConfiguration } from "./rtcConfiguration";
+import {
+    buildSignalingUrl,
+    CALL_ENDED_CLOSE_REASON,
+    iceCandidateMessage,
+    offerMessage,
+    parseServerMessage,
+    signalingProtocols,
+} from "./signalingMessages";
 import { useDeviceInputs } from "./useDeviceInputs";
+import { useRealtimeFeedback } from "./useRealtimeFeedback";
 
 interface UseWebSocketRTCProps {
     workflowId: number;
@@ -31,6 +40,25 @@ interface CleanupConnectionOptions {
     closePeerConnection?: boolean;
     delayPeerClose?: boolean;
 }
+
+// Delay before closing the peer connection after a user-initiated stop, so the
+// final audio/signalling frames can flush.
+const PEER_CLOSE_DELAY_MS = 500;
+
+// 'disconnected' is transient in WebRTC and usually recovers on its own (brief
+// network blip, Wi-Fi roam). Only treat it as a hang-up if it persists.
+const DISCONNECTED_GRACE_MS = 5000;
+
+// A signalling socket that neither opens nor errors would otherwise leave the
+// call stuck on "connecting" indefinitely.
+const WEBSOCKET_CONNECT_TIMEOUT_MS = 10000;
+
+const MICROPHONE_CONSTRAINTS: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+};
 
 const HANDLED_SERVICE_ERROR_TYPES = new Set([
     'quota_exceeded',
@@ -55,9 +83,9 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
     const [workflowConfigModalOpen, setWorkflowConfigModalOpen] = useState(false);
     const [workflowConfigError, setWorkflowConfigError] = useState<string | null>(null);
     const [isStarting, setIsStarting] = useState(false);
-    const [feedbackMessages, setFeedbackMessages] = useState<FeedbackMessage[]>([]);
     const initialContext = initialContextVariables || {};
     const { config: appConfig, loading: appConfigLoading, refresh: refreshAppConfig } = useAppConfig();
+    const { feedbackMessages, handleFeedbackMessage } = useRealtimeFeedback(onNodeTransition);
 
     const {
         audioInputs,
@@ -68,10 +96,6 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         getAudioInputDevices
     } = useDeviceInputs();
 
-    const useStun = true;
-    const useAudio = true;
-    const audioCodec = 'default';
-
     // TURN server credentials fetched at runtime from backend API
     // Uses time-limited credentials (TURN REST API) for security
     const turnCredentialsRef = useRef<TurnCredentialsResponse | null>(null);
@@ -80,15 +104,11 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
     const pcRef = useRef<RTCPeerConnection | null>(null);
     const wsRef = useRef<WebSocket | null>(null);
     const localStreamRef = useRef<MediaStream | null>(null);
-    const timeStartRef = useRef<number | null>(null);
-    const onNodeTransitionRef = useRef(onNodeTransition);
     const connectionActiveRef = useRef(connectionActive);
     const isCompletedRef = useRef(isCompleted);
     const gracefulDisconnectRef = useRef(false);
-
-    useEffect(() => {
-        onNodeTransitionRef.current = onNodeTransition;
-    }, [onNodeTransition]);
+    const disconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const pcId = useRef(`PC-${createUuid()}`);
 
     useEffect(() => {
         connectionActiveRef.current = connectionActive;
@@ -97,38 +117,6 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
     useEffect(() => {
         isCompletedRef.current = isCompleted;
     }, [isCompleted]);
-
-    // Generate a cryptographically secure unique ID
-    const generateSecureId = () => {
-        // Use Web Crypto API to generate random bytes
-        const array = new Uint8Array(16);
-        crypto.getRandomValues(array);
-        // Convert to hex string
-        return 'PC-' + Array.from(array)
-            .map(b => b.toString(16).padStart(2, '0'))
-            .join('');
-    };
-
-    const pc_id = useRef(generateSecureId());
-
-    // Mute/speaking state tracking refs (ephemeral signals, not rendered directly)
-    const userMutedRef = useRef(false);
-    const firstBotSpeechCompletedRef = useRef(false);
-    const currentAllowInterruptRef = useRef<boolean | undefined>(undefined);
-    const interruptWarningShownRef = useRef(false);
-
-    const getWebSocketUrl = useCallback(() => {
-        // Single source of truth for the browser→API base URL: the centrally
-        // resolved API client config (NEXT_PUBLIC_BACKEND_URL → the backend
-        // endpoint reported by /health → window.location.origin), seeded by
-        // createClientConfig and upgraded by AppConfigProvider. The backend now
-        // reports the endpoint it runs on, so the old localhost autodetect that
-        // forced :8000 (back when an unset endpoint fell through to the UI origin)
-        // is no longer needed.
-        const baseUrl = client.getConfig().baseUrl || resolveBrowserBackendUrl();
-        const wsUrl = baseUrl.replace(/^http/, 'ws');
-        return `${wsUrl}/api/v1/ws/signaling/${workflowId}/${workflowRunId}?token=${accessToken}`;
-    }, [workflowId, workflowRunId, accessToken]);
 
     const closePeerConnection = useCallback((pc: RTCPeerConnection | null, delayClose = false) => {
         if (!pc) return;
@@ -161,7 +149,7 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         };
 
         if (delayClose) {
-            setTimeout(close, 500);
+            setTimeout(close, PEER_CLOSE_DELAY_MS);
         } else {
             close();
         }
@@ -177,9 +165,18 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         }
     }, []);
 
+    const clearDisconnectTimer = useCallback(() => {
+        if (disconnectTimerRef.current) {
+            clearTimeout(disconnectTimerRef.current);
+            disconnectTimerRef.current = null;
+        }
+    }, []);
+
     const cleanupConnection = useCallback((options: CleanupConnectionOptions = {}) => {
         const graceful = options.graceful ?? true;
         const status = options.status ?? (graceful ? 'idle' : 'failed');
+
+        clearDisconnectTimer();
 
         gracefulDisconnectRef.current = graceful;
         connectionActiveRef.current = false;
@@ -202,68 +199,31 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         if (options.closePeerConnection !== false) {
             closePeerConnection(pcRef.current, options.delayPeerClose ?? false);
         }
-    }, [closePeerConnection, stopLocalStream]);
+    }, [clearDisconnectTimer, closePeerConnection, stopLocalStream]);
 
     const createPeerConnection = () => {
-        // Build ICE servers list
-        const iceServers: RTCIceServer[] = [];
-
-        // A `stun:` entry can only yield srflx, never relay — and srflx has been
-        // seen leaking through iceTransportPolicy: 'relay', so skip it entirely.
-        if (useStun && !appConfig?.forceTurnRelay) {
-            iceServers.push({ urls: ['stun:stun.l.google.com:19302'] });
-        }
-
-        // Add TURN server if credentials are available (time-limited credentials from backend)
-        const turnCredentials = turnCredentialsRef.current;
-        if (turnCredentials?.uris && turnCredentials.uris.length > 0) {
-            iceServers.push({
-                urls: turnCredentials.uris,
-                username: turnCredentials.username,
-                credential: turnCredentials.password
-            });
-
-            logger.info(`TURN server configured with ${turnCredentials.uris.length} URIs, TTL: ${turnCredentials.ttl}s`);
-        }
-
-        const config: RTCConfiguration = {
-            iceServers
-        };
-
-        // Diagnostic: when the backend is started with FORCE_TURN_RELAY=true,
-        // restrict the browser to relay-only candidates so media must traverse
-        // TURN. Lets you verify TURN connectivity end-to-end — a TURN
-        // misconfiguration surfaces as an ICE failure instead of silently
-        // falling back to host/srflx.
+        const rtcConfiguration = buildRtcConfiguration({
+            stunServerUrl: appConfig?.stunServerUrl,
+            forceTurnRelay: Boolean(appConfig?.forceTurnRelay),
+            turnCredentials: turnCredentialsRef.current,
+        });
         if (appConfig?.forceTurnRelay) {
-            config.iceTransportPolicy = 'relay';
             logger.info('FORCE_TURN_RELAY is on — restricting browser ICE to relay candidates only');
         }
 
-        const pc = new RTCPeerConnection(config);
+        const pc = new RTCPeerConnection(rtcConfiguration);
 
         // Set up ICE candidate trickling
         pc.addEventListener('icecandidate', (event) => {
-            if (wsRef.current?.readyState === WebSocket.OPEN) {
-                const message = {
-                    type: 'ice-candidate',
-                    payload: {
-                        candidate: event.candidate ? {
-                            candidate: event.candidate.candidate,
-                            sdpMid: event.candidate.sdpMid,
-                            sdpMLineIndex: event.candidate.sdpMLineIndex
-                        } : null,
-                        pc_id: pc_id.current
-                    }
-                };
-                wsRef.current.send(JSON.stringify(message));
+            const ws = wsRef.current;
+            if (ws?.readyState !== WebSocket.OPEN) return;
 
-                if (event.candidate) {
-                    logger.debug(`Sending ICE candidate: ${event.candidate.candidate}`);
-                } else {
-                    logger.debug('Sending end-of-candidates signal');
-                }
-            }
+            ws.send(iceCandidateMessage(pcId.current, event.candidate));
+            logger.debug(
+                event.candidate
+                    ? `Sending ICE candidate: ${event.candidate.candidate}`
+                    : 'Sending end-of-candidates signal',
+            );
         });
 
         const handlePeerStateChange = () => {
@@ -274,6 +234,8 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
                 pc.iceConnectionState === 'connected' ||
                 pc.iceConnectionState === 'completed'
             ) {
+                // Recovered from a transient drop.
+                clearDisconnectTimer();
                 setConnectionStatus('connected');
                 return;
             }
@@ -283,14 +245,24 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
                 return;
             }
 
-            if (
-                pc.connectionState === 'closed' ||
-                pc.connectionState === 'disconnected' ||
-                pc.iceConnectionState === 'closed' ||
-                pc.iceConnectionState === 'disconnected'
-            ) {
-                logger.info('Peer connection ended - cleaning up connection');
+            if (pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') {
+                logger.info('Peer connection closed - cleaning up connection');
                 cleanupConnection({ graceful: true, status: 'idle' });
+                return;
+            }
+
+            if (
+                (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') &&
+                !disconnectTimerRef.current
+            ) {
+                logger.info('Peer connection disconnected - waiting for recovery');
+                disconnectTimerRef.current = setTimeout(() => {
+                    disconnectTimerRef.current = null;
+                    if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+                        logger.info('Peer connection did not recover - cleaning up connection');
+                        cleanupConnection({ graceful: true, status: 'idle' });
+                    }
+                }, DISCONNECTED_GRACE_MS);
             }
         };
 
@@ -307,29 +279,79 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         return pc;
     };
 
+    const handleServerError = useCallback((payload: { message?: string; error_type?: string }) => {
+        const errorType = payload.error_type;
+
+        if (errorType && HANDLED_SERVICE_ERROR_TYPES.has(errorType)) {
+            // Handled business-logic case (quota / service key): log as info and
+            // show the user a dialog instead of a generic failure.
+            logger.info('Quota/service key error, showing user dialog:', payload.message);
+            setApiKeyErrorCode(errorType);
+            setApiKeyError(payload.message || 'Service quota exceeded');
+            setApiKeyModalOpen(true);
+            cleanupConnection({ graceful: false, status: 'failed' });
+            return;
+        }
+
+        if (errorType && SPENT_RUN_ERROR_TYPES.has(errorType)) {
+            logger.info('Run is no longer callable:', payload.message);
+            setPermissionError(payload.message || 'This test run has already finished.');
+            // Completed rather than failed: the run did its work, so the footer
+            // offers a new test instead of a retry that would be refused again.
+            cleanupConnection({ graceful: true, status: 'idle' });
+            return;
+        }
+
+        logger.error('Server error:', payload);
+        setPermissionError(payload.message || 'Server error');
+        cleanupConnection({ graceful: false, status: 'failed' });
+    }, [cleanupConnection, setPermissionError]);
+
     const connectWebSocket = useCallback(async () => {
-        const wsUrl = getWebSocketUrl();
+        if (!accessToken) {
+            throw new Error('Not authenticated');
+        }
+
+        // Single source of truth for the browser→API base URL: the centrally
+        // resolved API client config (NEXT_PUBLIC_BACKEND_URL → the backend
+        // endpoint reported by /health → window.location.origin).
+        const wsUrl = buildSignalingUrl(
+            client.getConfig().baseUrl || resolveBrowserBackendUrl(),
+            workflowId,
+            workflowRunId,
+        );
 
         return new Promise<void>((resolve, reject) => {
             logger.info(`Connecting to WebSocket: ${wsUrl}`);
 
-            const ws = new WebSocket(wsUrl);
+            const ws = new WebSocket(wsUrl, signalingProtocols(accessToken));
+
+            const connectTimer = setTimeout(() => {
+                ws.onopen = null;
+                ws.onerror = null;
+                ws.onclose = null;
+                ws.close();
+                reject(new Error(`WebSocket connection timed out at ${wsUrl}`));
+            }, WEBSOCKET_CONNECT_TIMEOUT_MS);
 
             ws.onopen = () => {
+                clearTimeout(connectTimer);
                 logger.info('WebSocket connected');
                 wsRef.current = ws;
                 resolve();
             };
 
             ws.onerror = (error) => {
+                clearTimeout(connectTimer);
                 logger.error('WebSocket error:', error);
                 reject(new Error(`WebSocket connection failed at ${wsUrl}`));
             };
 
             ws.onclose = (event) => {
+                clearTimeout(connectTimer);
                 logger.info('WebSocket closed');
                 wsRef.current = null;
-                if (event.reason === 'call ended') {
+                if (event.reason === CALL_ENDED_CLOSE_REASON) {
                     cleanupConnection({
                         graceful: true,
                         status: 'idle',
@@ -348,334 +370,135 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
             };
 
             ws.onmessage = async (event) => {
+                const message = parseServerMessage(event.data);
+                if (!message) {
+                    logger.warn('Ignoring malformed signaling message');
+                    return;
+                }
+
                 try {
-                    const message = JSON.parse(event.data);
-
                     switch (message.type) {
-                        case 'answer':
+                        case 'answer': {
                             // Set remote description immediately (may have no candidates)
-                            const answer = message.payload;
                             logger.debug('Received answer from server');
-
-                            if (pcRef.current) {
-                                await pcRef.current.setRemoteDescription({
+                            const pc = pcRef.current;
+                            if (pc) {
+                                await pc.setRemoteDescription({
                                     type: 'answer',
-                                    sdp: answer.sdp
+                                    sdp: message.payload.sdp,
                                 });
                                 connectionActiveRef.current = true;
                                 setConnectionActive(true);
                                 logger.info('Remote description set');
                             }
-                            break;
+                            return;
+                        }
 
-                        case 'ice-candidate':
-                            // Add ICE candidate from server
+                        case 'ice-candidate': {
                             const candidate = message.payload.candidate;
-
-                            if (candidate && pcRef.current) {
-                                try {
-                                    await pcRef.current.addIceCandidate({
-                                        candidate: candidate.candidate,
-                                        sdpMid: candidate.sdpMid,
-                                        sdpMLineIndex: candidate.sdpMLineIndex
-                                    });
-                                    logger.debug(`Added remote ICE candidate: ${candidate.candidate}`);
-                                } catch (e) {
-                                    logger.error('Failed to add ICE candidate:', e);
-                                }
-                            } else if (!candidate) {
+                            if (!candidate) {
                                 logger.debug('Received end-of-candidates signal from server');
+                                return;
                             }
-                            break;
+                            try {
+                                await pcRef.current?.addIceCandidate(candidate);
+                                logger.debug(`Added remote ICE candidate: ${candidate.candidate}`);
+                            } catch (e) {
+                                logger.error('Failed to add ICE candidate:', e);
+                            }
+                            return;
+                        }
 
                         case 'error':
-                            // Check if this is a quota/service key error
-                            if (HANDLED_SERVICE_ERROR_TYPES.has(message.payload?.error_type)) {
-                                // Log as info since it's a handled business logic case
-                                logger.info('Quota/service key error, showing user dialog:', message.payload.message);
-
-                                // Set error state for display
-                                setApiKeyErrorCode(message.payload.error_type);
-                                setApiKeyError(message.payload.message || 'Service quota exceeded');
-                                setApiKeyModalOpen(true);
-
-                                // Stop the connection and surface the handled service error.
-                                cleanupConnection({ graceful: false, status: 'failed' });
-                            } else if (SPENT_RUN_ERROR_TYPES.has(message.payload?.error_type)) {
-                                logger.info('Run is no longer callable:', message.payload.message);
-                                setPermissionError(
-                                    message.payload?.message || 'This test run has already finished.'
-                                );
-                                // Completed rather than failed: the run did its
-                                // work, so the footer offers a new test instead
-                                // of a retry that would be refused again.
-                                cleanupConnection({ graceful: true, status: 'idle' });
-                            } else {
-                                const serverErrorMessage = message.payload?.message || 'Server error';
-                                logger.error('Server error:', message.payload);
-                                setPermissionError(serverErrorMessage);
-                                cleanupConnection({ graceful: false, status: 'failed' });
-                            }
-                            break;
+                            handleServerError(message.payload);
+                            return;
 
                         case 'call-ended':
                             logger.info('Call ended by server:', message.payload);
                             cleanupConnection({ graceful: true, status: 'idle' });
-                            break;
-
-                        case 'rtf-user-transcription': {
-                            const transcription = message.payload;
-
-                            // Show one-time warning if user speaks while muted on a no-interrupt node
-                            // Skip during initial bot greeting (muted by MuteUntilFirstBotComplete strategy)
-                            if (
-                                !interruptWarningShownRef.current &&
-                                firstBotSpeechCompletedRef.current &&
-                                userMutedRef.current &&
-                                currentAllowInterruptRef.current === false
-                            ) {
-                                interruptWarningShownRef.current = true;
-                                setFeedbackMessages(prev => [...prev, {
-                                    id: `interrupt-warning-${Date.now()}`,
-                                    type: 'interrupt-warning',
-                                    text: 'Interruption is disabled for this step. The bot will finish speaking before processing your input. You can enable interruption in the workflow editor.',
-                                    timestamp: new Date().toISOString(),
-                                }]);
-                            }
-
-                            setFeedbackMessages(prev => {
-                                // Step 1: Finalize the last bot message (user started speaking)
-                                const messagesWithBotFinalized = prev.map((msg, idx) => {
-                                    const isLastMessage = idx === prev.length - 1;
-                                    const isUnfinalizedBotMessage = msg.type === 'bot-text' && !msg.final;
-                                    return isLastMessage && isUnfinalizedBotMessage
-                                        ? { ...msg, final: true }
-                                        : msg;
-                                });
-
-                                // Step 2: Remove any previous interim transcription
-                                const messagesWithoutInterim = messagesWithBotFinalized.filter(
-                                    msg => !(msg.type === 'user-transcription' && !msg.final)
-                                );
-
-                                // Step 3: Add new transcription (interim or final)
-                                return [...messagesWithoutInterim, {
-                                    id: `user-${Date.now()}`,
-                                    type: 'user-transcription',
-                                    text: transcription.text,
-                                    final: transcription.final,
-                                    timestamp: new Date().toISOString(),
-                                }];
-                            });
-                            break;
-                        }
-
-                        case 'rtf-bot-text': {
-                            // TTS text comes as sentences/phrases, concatenate with space
-                            setFeedbackMessages(prev => {
-                                const last = prev[prev.length - 1];
-                                if (last && last.type === 'bot-text' && !last.final) {
-                                    // Append to existing bot message
-                                    return [
-                                        ...prev.slice(0, -1),
-                                        { ...last, text: last.text + ' ' + message.payload.text }
-                                    ];
-                                }
-                                // Start new bot message
-                                return [...prev, {
-                                    id: `bot-${Date.now()}`,
-                                    type: 'bot-text',
-                                    text: message.payload.text,
-                                    final: false,
-                                    timestamp: new Date().toISOString(),
-                                }];
-                            });
-                            break;
-                        }
-
-                        case 'rtf-function-call-start': {
-                            const { function_name, tool_call_id, arguments: toolArguments } = message.payload;
-                            setFeedbackMessages(prev => {
-                                // Check if we already have this function call
-                                const existingId = tool_call_id
-                                    ? `func-${tool_call_id}`
-                                    : `func-${Date.now()}`;
-                                if (prev.some(msg => msg.id === existingId)) {
-                                    return prev;
-                                }
-                                return [...prev, {
-                                    id: existingId,
-                                    type: 'function-call',
-                                    text: function_name ?? 'tool',
-                                    functionName: function_name ?? 'tool',
-                                    toolCallId: tool_call_id,
-                                    arguments: toolArguments,
-                                    status: 'running',
-                                    timestamp: new Date().toISOString(),
-                                }];
-                            });
-                            break;
-                        }
-
-                        case 'rtf-function-call-end': {
-                            const { tool_call_id, result } = message.payload;
-                            setFeedbackMessages(prev => prev.map(msg =>
-                                msg.id === `func-${tool_call_id}`
-                                    ? { ...msg, status: 'completed' as const, text: result || msg.text, result }
-                                    : msg
-                            ));
-                            break;
-                        }
-
-                        case 'rtf-node-transition': {
-                            const {
-                                node_id,
-                                node_name,
-                                previous_node_id,
-                                previous_node_name,
-                                allow_interrupt,
-                            } = message.payload;
-                            currentAllowInterruptRef.current = allow_interrupt;
-                            const transitionTimestamp = new Date().toISOString();
-                            const transition: ConversationNodeTransitionItem = {
-                                kind: 'node-transition',
-                                id: `node-${Date.now()}`,
-                                timestamp: transitionTimestamp,
-                                nodeId: node_id,
-                                nodeName: node_name ?? 'Node',
-                                previousNodeId: previous_node_id,
-                                previousNodeName: previous_node_name,
-                                allowInterrupt: allow_interrupt,
-                            };
-                            setFeedbackMessages(prev => [...prev, {
-                                id: transition.id,
-                                type: 'node-transition',
-                                text: transition.nodeName,
-                                nodeId: transition.nodeId,
-                                nodeName: transition.nodeName,
-                                previousNodeId: transition.previousNodeId,
-                                previousNode: previous_node_name,
-                                allowInterrupt: allow_interrupt,
-                                timestamp: transitionTimestamp,
-                            }]);
-                            onNodeTransitionRef.current?.(transition);
-                            break;
-                        }
-
-                        case 'rtf-ttfb-metric': {
-                            const { ttfb_seconds, processor, model, kind } = message.payload;
-                            // Only the LLM's TTFB is shown (as reasoning delay). STT and TTS
-                            // TTFB can arrive mid-reply, and any message between two bot-text
-                            // chunks splits the bot bubble.
-                            if (!isLlmTtfb(kind)) {
-                                break;
-                            }
-                            setFeedbackMessages(prev => [...prev, {
-                                id: `ttfb-${Date.now()}`,
-                                type: 'ttfb-metric',
-                                text: `${(ttfb_seconds * 1000).toFixed(0)}ms`,
-                                ttfbSeconds: ttfb_seconds,
-                                processor,
-                                model,
-                                timestamp: new Date().toISOString(),
-                            }]);
-                            break;
-                        }
-
-                        case 'rtf-pipeline-error': {
-                            const { error, fatal, processor: errorProcessor } = message.payload;
-                            setFeedbackMessages(prev => [...prev, {
-                                id: `error-${Date.now()}`,
-                                type: 'pipeline-error',
-                                text: error,
-                                fatal,
-                                processor: errorProcessor,
-                                timestamp: new Date().toISOString(),
-                            }]);
-                            break;
-                        }
-
-                        // Ephemeral state signals — update refs only, no UI messages
-                        case 'rtf-bot-started-speaking':
-                            break;
-
-                        case 'rtf-bot-stopped-speaking':
-                            if (!firstBotSpeechCompletedRef.current) {
-                                firstBotSpeechCompletedRef.current = true;
-                            }
-                            // Finalize the last bot message so "speaking..." indicator is removed
-                            setFeedbackMessages(prev => {
-                                const lastIdx = prev.length - 1;
-                                const last = prev[lastIdx];
-                                if (last && last.type === 'bot-text' && !last.final) {
-                                    const updated = [...prev];
-                                    updated[lastIdx] = { ...last, final: true };
-                                    return updated;
-                                }
-                                return prev;
-                            });
-                            break;
-
-                        case 'rtf-user-mute-started':
-                            userMutedRef.current = true;
-                            break;
-
-                        case 'rtf-user-mute-stopped':
-                            userMutedRef.current = false;
-                            break;
+                            return;
 
                         default:
-                            logger.warn('Unknown message type:', message.type);
+                            // Everything else is realtime feedback for the conversation view.
+                            handleFeedbackMessage(message);
                     }
                 } catch (e) {
                     logger.error('Failed to handle WebSocket message:', e);
                 }
             };
         });
-    }, [getWebSocketUrl, cleanupConnection, setPermissionError]);
+    }, [accessToken, workflowId, workflowRunId, cleanupConnection, handleServerError, handleFeedbackMessage]);
 
     const negotiate = async () => {
         const pc = pcRef.current;
         const ws = wsRef.current;
 
         if (!pc || !ws || ws.readyState !== WebSocket.OPEN) {
-            logger.error('Cannot negotiate: PC or WebSocket not ready');
-            return;
+            throw new Error('Cannot negotiate: peer connection or WebSocket not ready');
         }
 
+        // Create offer
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        const localDescription = pc.localDescription;
+        if (!localDescription) {
+            throw new Error('Local description missing after createOffer');
+        }
+
+        // Send offer immediately via WebSocket (without waiting for ICE gathering)
+        ws.send(offerMessage({
+            sdp: localDescription.sdp,
+            pcId: pcId.current,
+            workflowId,
+            workflowRunId,
+            callContextVars: initialContext,
+        }));
+        logger.info('Sent offer via WebSocket (ICE trickling enabled)');
+    };
+
+    // Time-limited TURN credentials from the backend. Skipped when the server
+    // reports no TURN server, which avoids a 503 on OSS local deployments that
+    // don't run coturn. Never throws: the call can proceed on STUN alone.
+    const fetchTurnCredentials = async () => {
+        if (appConfig?.turnEnabled === false) {
+            logger.info('TURN server disabled in app config, using STUN only');
+            return;
+        }
         try {
-            // Create offer
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
-
-            const localDescription = pc.localDescription;
-            if (!localDescription) return;
-
-            let sdp = localDescription.sdp;
-
-            if (audioCodec !== 'default') {
-                sdp = sdpFilterCodec('audio', audioCodec, sdp);
+            const turnResponse = await getTurnCredentialsApiV1TurnCredentialsGet({
+                headers: {
+                    'Authorization': `Bearer ${accessToken}`,
+                },
+            });
+            if (turnResponse.data) {
+                turnCredentialsRef.current = turnResponse.data;
+                logger.info(`TURN credentials obtained, TTL: ${turnResponse.data.ttl}s`);
+            } else if (turnResponse.response?.status === 503) {
+                // TURN not configured on server - this is OK, we'll use STUN only
+                logger.info('TURN server not configured, using STUN only');
+            } else {
+                logger.warn(`Failed to fetch TURN credentials: ${turnResponse.response?.status}`);
             }
-
-            // Send offer immediately via WebSocket (without waiting for ICE gathering)
-            const message = {
-                type: 'offer',
-                payload: {
-                    sdp: sdp,
-                    type: 'offer',
-                    pc_id: pc_id.current,
-                    workflow_id: workflowId,
-                    workflow_run_id: workflowRunId,
-                    call_context_vars: initialContext
-                }
-            };
-
-            ws.send(JSON.stringify(message));
-            logger.info('Sent offer via WebSocket (ICE trickling enabled)');
-
         } catch (e) {
-            logger.error(`Negotiation failed: ${e}`);
-            setConnectionStatus('failed');
+            logger.warn('Failed to fetch TURN credentials, continuing without TURN:', e);
+        }
+    };
+
+    const acquireMicrophone = async (): Promise<MediaStream> => {
+        const audio: MediaTrackConstraints = selectedAudioInput
+            ? { ...MICROPHONE_CONSTRAINTS, deviceId: { exact: selectedAudioInput } }
+            : MICROPHONE_CONSTRAINTS;
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio });
+            // Release any stream still held from a prior attempt before
+            // retaining the new one, so re-entry can't leak a device.
+            stopLocalStream();
+            localStreamRef.current = stream;
+            return stream;
+        } catch (err) {
+            logger.error(`Could not acquire media: ${err}`);
+            throw new Error('Could not acquire media');
         }
     };
 
@@ -691,39 +514,23 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
         setConnectionStatus('connecting');
 
         try {
-            // Fetch time-limited TURN credentials from backend API only if the
-            // server reports a TURN server is configured. Skipping the request
-            // avoids a 503 on OSS local deployments that don't run coturn.
-            if (appConfig?.turnEnabled === false) {
-                logger.info('TURN server disabled in app config, using STUN only');
-            } else {
-                try {
-                    const turnResponse = await getTurnCredentialsApiV1TurnCredentialsGet({
-                        headers: {
-                            'Authorization': `Bearer ${accessToken}`,
-                        },
-                    });
-                    if (turnResponse.data) {
-                        turnCredentialsRef.current = turnResponse.data;
-                        logger.info(`TURN credentials obtained, TTL: ${turnResponse.data.ttl}s`);
-                    } else if (turnResponse.response?.status === 503) {
-                        // TURN not configured on server - this is OK, we'll use STUN only
-                        logger.info('TURN server not configured, using STUN only');
-                    } else {
-                        logger.warn(`Failed to fetch TURN credentials: ${turnResponse.response?.status}`);
-                    }
-                } catch (e) {
-                    logger.warn('Failed to fetch TURN credentials, continuing without TURN:', e);
-                }
-            }
+            // The three pre-flight calls are independent, so run them together
+            // instead of paying their round trips one after another.
+            const authHeaders = { 'Authorization': `Bearer ${accessToken}` };
+            const [, response, workflowResponse] = await Promise.all([
+                fetchTurnCredentials(),
+                validateUserConfigurationsApiV1UserConfigurationsUserValidateGet({
+                    headers: authHeaders,
+                }),
+                validateWorkflowApiV1WorkflowWorkflowIdValidatePost({
+                    path: {
+                        workflow_id: workflowId,
+                    },
+                    headers: authHeaders,
+                }),
+            ]);
 
             // Validate API keys
-            const response = await validateUserConfigurationsApiV1UserConfigurationsUserValidateGet({
-                headers: {
-                    'Authorization': `Bearer ${accessToken}`,
-                },
-            });
-
             if (response.error) {
                 const isServiceUnavailable = response.response?.status === 503;
                 const message = detailFromError(
@@ -752,15 +559,6 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
             }
 
             // Validate workflow
-            const workflowResponse = await validateWorkflowApiV1WorkflowWorkflowIdValidatePost({
-                path: {
-                    workflow_id: workflowId,
-                },
-                headers: {
-                    'Authorization': `Bearer ${accessToken}`,
-                },
-            });
-
             if (workflowResponse.error) {
                 setWorkflowConfigModalOpen(true);
                 let msg = 'Workflow validation failed';
@@ -775,52 +573,30 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
                 return;
             }
 
-            // Connect WebSocket first
-            await connectWebSocket();
+            // The signalling socket and the microphone are independent too.
+            // allSettled (not all) so a late-resolving stream is always
+            // retained in localStreamRef and released by the cleanup below.
+            const [socketResult, micResult] = await Promise.allSettled([
+                connectWebSocket(),
+                acquireMicrophone(),
+            ]);
+            if (socketResult.status === 'rejected') throw socketResult.reason;
+            if (micResult.status === 'rejected') throw micResult.reason;
 
-            // Create peer connection
-            timeStartRef.current = null;
             const pc = createPeerConnection();
-
-            // Set up media constraints
-            const constraints: MediaStreamConstraints = {
-                audio: false,
-            };
-
-            if (useAudio) {
-                const audioConstraints: MediaTrackConstraints = {};
-                if (selectedAudioInput) {
-                    audioConstraints.deviceId = { exact: selectedAudioInput };
-                }
-                constraints.audio = Object.keys(audioConstraints).length ? audioConstraints : true;
-            }
-
-            // Get user media and negotiate
-            if (constraints.audio) {
-                try {
-                    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-                    // Release any stream still held from a prior attempt before
-                    // retaining the new one, so re-entry can't leak a device.
-                    stopLocalStream();
-                    localStreamRef.current = stream;
-                    stream.getTracks().forEach((track) => {
-                        pc.addTrack(track, stream);
-                    });
-                    await negotiate();
-                } catch (err) {
-                    logger.error(`Could not acquire media: ${err}`);
-                    setPermissionError('Could not acquire media');
-                    setConnectionStatus('failed');
-                }
-            } else {
-                await negotiate();
-            }
+            const stream = micResult.value;
+            stream.getTracks().forEach((track) => {
+                pc.addTrack(track, stream);
+            });
+            await negotiate();
         } catch (error) {
             logger.error('Failed to start connection:', error);
             if (error instanceof Error) {
                 setPermissionError(error.message);
             }
-            setConnectionStatus('failed');
+            // Release whatever was already opened (socket, peer connection,
+            // microphone) instead of leaving it dangling after a failed start.
+            cleanupConnection({ graceful: false, status: 'failed' });
         } finally {
             setIsStarting(false);
         }
@@ -833,15 +609,26 @@ export const useWebSocketRTC = ({ workflowId, workflowRunId, accessToken, initia
     // Cleanup on unmount
     useEffect(() => {
         return () => {
+            clearDisconnectTimer();
             stopLocalStream();
-            if (wsRef.current) {
-                wsRef.current.close();
+            // Detach handlers first: a late onclose/state event must not call
+            // setState on an unmounted component.
+            const ws = wsRef.current;
+            if (ws) {
+                ws.onopen = null;
+                ws.onerror = null;
+                ws.onclose = null;
+                ws.onmessage = null;
+                ws.close();
+                wsRef.current = null;
             }
-            if (pcRef.current) {
-                pcRef.current.close();
+            const pc = pcRef.current;
+            if (pc) {
+                pc.close();
+                pcRef.current = null;
             }
         };
-    }, [stopLocalStream]);
+    }, [clearDisconnectTimer, stopLocalStream]);
 
     return {
         audioRef,

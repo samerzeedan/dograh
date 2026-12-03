@@ -17,19 +17,28 @@ TURN Authentication:
 import asyncio
 import ipaddress
 import os
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Dict, List, Optional, Set
 
-from aiortc import RTCIceServer
+from aiortc import RTCIceCandidate, RTCIceServer
 from aiortc.sdp import candidate_from_sdp
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from loguru import logger
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.utils.run_context import set_current_org_id, set_current_run_id
+from pydantic import ValidationError
 from starlette.websockets import WebSocketState
 
-from api.constants import ENABLE_COTURN, ENVIRONMENT, FORCE_TURN_RELAY, SERVER_IP
+from api.constants import (
+    BACKEND_API_ENDPOINT,
+    ENABLE_COTURN,
+    ENVIRONMENT,
+    FORCE_TURN_RELAY,
+    SERVER_IP,
+    STUN_SERVER_URL,
+)
 from api.db import db_client
 from api.db.models import UserModel
 from api.enums import Environment, WorkflowRunMode
@@ -45,7 +54,23 @@ from api.routes.turn_credentials import (
     TURN_SECRET,
     generate_turn_credentials,
 )
-from api.services.auth.depends import get_user_ws
+from api.schemas.webrtc_signaling import (
+    AnswerMessage,
+    AnswerPayload,
+    CallEndedMessage,
+    CallEndedPayload,
+    IceCandidateMessage,
+    IceCandidatePayload,
+    OfferMessage,
+    OfferPayload,
+    OutboundMessage,
+    RenegotiateMessage,
+    RenegotiatePayload,
+    error_message,
+    parse_signaling_message,
+    to_wire,
+)
+from api.services.auth.depends import WS_AUTH_SUBPROTOCOL, get_user_ws
 from api.services.call_concurrency import (
     CallConcurrencyLimitError,
     WorkflowRunSlotAlreadyBoundError,
@@ -58,8 +83,20 @@ from api.services.pipecat.ws_sender_registry import (
 )
 from api.services.quota_service import authorize_workflow_run_start
 from api.services.workflow.embed_session_service import validate_embed_origin
+from api.utils.common import is_local_or_private_url
 
 router = APIRouter(prefix="/ws")
+
+# RFC 6598 shared address space (Tailscale and similar overlays). Built once:
+# constructing the network on every candidate check is wasted work on the
+# signalling hot path.
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+# Wire-protocol constants shared with the browser client. The client treats
+# CALL_ENDED_CLOSE_REASON as "the server ended the call" (vs. a transport drop).
+CALL_ENDED_CLOSE_REASON = "call ended"
+PEER_CONNECTION_TIMEOUT_SECS = 60
+RELAY_CANDIDATE_TYPE = "relay"
 
 
 class NonRelayFilterPolicy(Enum):
@@ -85,7 +122,7 @@ def is_cgnat_ip(ip_str: str) -> bool:
     except ValueError:
         return False
 
-    return ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10")
+    return ip.version == 4 and ip in _CGNAT_NETWORK
 
 
 def is_local_or_cgnat_ip(ip_str: str) -> bool:
@@ -164,16 +201,20 @@ def is_private_ip_candidate(candidate_str: str) -> bool:
     Returns:
         True if the candidate contains a private IP, False otherwise.
     """
+    candidate = _parse_candidate(candidate_str)
+    return candidate is not None and is_local_or_cgnat_ip(candidate.ip)
+
+
+def _parse_candidate(candidate_str: str) -> Optional[RTCIceCandidate]:
+    """Parse an SDP candidate line with aiortc's own parser.
+
+    Returns None for malformed input instead of raising, so a bad candidate
+    from a client can never break signalling.
+    """
     try:
-        parts = candidate_str.split()
-        # Find "typ" and get the IP which is 2 positions before it
-        if "typ" in parts:
-            typ_index = parts.index("typ")
-            ip_str = parts[typ_index - 2]
-            return is_local_or_cgnat_ip(ip_str)
-    except (ValueError, IndexError):
-        pass
-    return False
+        return candidate_from_sdp(candidate_str)
+    except (AssertionError, ValueError, IndexError):
+        return None
 
 
 def _keep_candidate(candidate_str: str, policy: NonRelayFilterPolicy) -> bool:
@@ -182,7 +223,8 @@ def _keep_candidate(candidate_str: str, policy: NonRelayFilterPolicy) -> bool:
     Relay candidates always pass — a relay with a private IP (LAN TURN server)
     must never be dropped regardless of policy.
     """
-    if " typ relay" in candidate_str:
+    parsed = _parse_candidate(candidate_str)
+    if parsed is not None and parsed.type == RELAY_CANDIDATE_TYPE:
         return True
     if policy == NonRelayFilterPolicy.NONE:
         return True
@@ -210,7 +252,8 @@ def filter_outbound_sdp(sdp: str) -> str:
             if not _keep_candidate(candidate_str, ICE_OUTBOUND_POLICY):
                 dropped += 1
                 continue
-            if " typ relay" in candidate_str:
+            parsed = _parse_candidate(candidate_str)
+            if parsed is not None and parsed.type == RELAY_CANDIDATE_TYPE:
                 kept_relay += 1
         filtered.append(line)
 
@@ -243,9 +286,16 @@ def get_ice_servers(user_id: Optional[str] = None) -> List[RTCIceServer]:
     # A `stun:` entry can only yield srflx, never relay, so it cannot help a
     # relay-only connection — it only gathers a public IP that
     # filter_outbound_sdp() strips back out. Matches the client-side skip.
-    servers: List[RTCIceServer] = (
-        [] if FORCE_TURN_RELAY else [RTCIceServer(urls="stun:stun.l.google.com:19302")]
+    # A public STUN lookup can only add a server-reflexive address. On a local
+    # deployment that lookup hits its 5s timeout before the answer is sent, so
+    # every Test Audio click waits even though the host candidate is the one
+    # that connects. Host candidates are enough on a private address.
+    local_call = bool(BACKEND_API_ENDPOINT) and is_local_or_private_url(
+        BACKEND_API_ENDPOINT
     )
+    servers: List[RTCIceServer] = []
+    if STUN_SERVER_URL and not FORCE_TURN_RELAY and not local_call:
+        servers.append(RTCIceServer(urls=STUN_SERVER_URL))
 
     # Check if TURN is configured. ENABLE_COTURN is the deployment's declared
     # answer to "is there a TURN server?" — the same flag /health advertises to
@@ -298,10 +348,24 @@ def get_ice_servers(user_id: Optional[str] = None) -> List[RTCIceServer]:
             )
         )
         logger.warning(
-            f"TURN server configured with static credentials (consider using TURN_SECRET for time-limited auth)"
+            "TURN server configured with static credentials (consider using TURN_SECRET for time-limited auth)"
         )
 
     return servers
+
+
+@dataclass(frozen=True)
+class SignalingSession:
+    """Immutable context of one signaling WebSocket, shared by its handlers."""
+
+    workflow_id: int
+    workflow_run_id: int
+    user: UserModel
+    organization_id: int
+    connection_key: str
+    enforce_call_concurrency: bool = False
+    call_concurrency_source: str = "webrtc"
+    allow_client_context_vars: bool = True
 
 
 class SignalingManager:
@@ -391,6 +455,21 @@ class SignalingManager:
         except Exception as e:
             logger.debug(f"Failed to close signaling WebSocket: {e}")
 
+    async def _send(self, ws: WebSocket, message: OutboundMessage) -> None:
+        await ws.send_json(to_wire(message))
+
+    def _answer_message(self, pc: SmallWebRTCConnection, pc_id: str) -> AnswerMessage:
+        """Answer for ``pc`` with non-allowed ICE candidates stripped.
+
+        ``pc_id`` is always the id the client chose, so a reused connection and
+        a new one answer identically.
+        """
+        return AnswerMessage(
+            payload=AnswerPayload(
+                sdp=filter_outbound_sdp(pc.get_answer()["sdp"]), pc_id=pc_id
+            )
+        )
+
     async def _notify_call_ended_and_close_websocket(
         self,
         websocket: WebSocket,
@@ -400,17 +479,16 @@ class SignalingManager:
     ) -> None:
         await self._send_json_if_connected(
             websocket,
-            {
-                "type": "call-ended",
-                "payload": {
-                    "workflow_run_id": workflow_run_id,
-                    "pc_id": pc_id,
-                    "reason": reason,
-                },
-            },
+            to_wire(
+                CallEndedMessage(
+                    payload=CallEndedPayload(
+                        workflow_run_id=workflow_run_id, pc_id=pc_id, reason=reason
+                    )
+                )
+            ),
         )
         await self._close_websocket_if_connected(
-            websocket, code=1000, reason="call ended"
+            websocket, code=1000, reason=CALL_ENDED_CLOSE_REASON
         )
 
     async def handle_websocket(
@@ -425,26 +503,41 @@ class SignalingManager:
         allow_client_context_vars: bool = True,
     ):
         """Handle WebSocket connection for signaling."""
-        await websocket.accept()
+        # A client that authenticated via subprotocol requires the server to
+        # select that subprotocol, or the browser fails the handshake.
+        offered = websocket.scope.get("subprotocols") or []
+        await websocket.accept(
+            subprotocol=WS_AUTH_SUBPROTOCOL if WS_AUTH_SUBPROTOCOL in offered else None
+        )
         connection_id = f"{workflow_id}:{workflow_run_id}:{user.id}"
         connection_key = f"{connection_id}:{id(websocket)}"
+        session = SignalingSession(
+            workflow_id=workflow_id,
+            workflow_run_id=workflow_run_id,
+            user=user,
+            organization_id=organization_id,
+            connection_key=connection_key,
+            enforce_call_concurrency=enforce_call_concurrency,
+            call_concurrency_source=call_concurrency_source,
+            allow_client_context_vars=allow_client_context_vars,
+        )
         self._connections[connection_key] = websocket
 
         try:
             while True:
-                message = await websocket.receive_json()
-                await self._handle_message(
-                    websocket,
-                    message,
-                    workflow_id,
-                    workflow_run_id,
-                    user,
-                    organization_id,
-                    connection_key,
-                    enforce_call_concurrency,
-                    call_concurrency_source,
-                    allow_client_context_vars,
-                )
+                raw_message = await websocket.receive_json()
+                try:
+                    await self._handle_message(websocket, raw_message, session)
+                except (WebSocketDisconnect, asyncio.CancelledError):
+                    raise
+                except Exception as e:
+                    # One bad message (e.g. a failed renegotiation) must not
+                    # tear down a live call's signalling channel.
+                    logger.error(f"Signaling message failed for {connection_id}: {e}")
+                    await self._send_json_if_connected(
+                        websocket,
+                        to_wire(error_message("Signaling request failed")),
+                    )
         except WebSocketDisconnect:
             logger.info(f"WebSocket disconnected for {connection_id}")
         except Exception as e:
@@ -466,6 +559,17 @@ class SignalingManager:
             # SmallWebRTCRequestHandler's _pcs_map. This is suitable for
             # multi-worker FastAPI deployments where state cannot be shared.
             for pc_id in peer_ids:
+                existing = self._peer_connections.get(pc_id)
+                if existing is not None and existing.is_connected():
+                    # Media flows peer to peer once connected, so a dropped
+                    # signalling socket (reload, proxy idle timeout, network
+                    # blip) must not hang up a live call. The peer connection's
+                    # own closed handler releases it when the media path ends.
+                    logger.info(
+                        f"Keeping connected peer connection {pc_id} after "
+                        f"signalling socket closed"
+                    )
+                    continue
                 self._peer_connection_owners.pop(pc_id, None)
                 pc = self._peer_connections.pop(pc_id, None)
                 if pc:
@@ -478,276 +582,220 @@ class SignalingManager:
                         )
 
     async def _handle_message(
-        self,
-        ws: WebSocket,
-        message: dict,
-        workflow_id: int,
-        workflow_run_id: int,
-        user: UserModel,
-        organization_id: int,
-        connection_key: str,
-        enforce_call_concurrency: bool,
-        call_concurrency_source: str = "webrtc",
-        allow_client_context_vars: bool = True,
+        self, ws: WebSocket, raw_message: object, session: SignalingSession
     ):
-        """Handle incoming WebSocket messages."""
-        msg_type = message.get("type")
-        payload = message.get("payload", {})
-
-        if msg_type == "offer":
-            await self._handle_offer(
-                ws,
-                payload,
-                workflow_id,
-                workflow_run_id,
-                user,
-                organization_id,
-                connection_key,
-                enforce_call_concurrency,
-                call_concurrency_source,
-                allow_client_context_vars,
+        """Validate an incoming message and dispatch it on its type."""
+        try:
+            message = parse_signaling_message(raw_message)
+        except ValidationError as e:
+            # Log the error count only: the payload carries SDP and credentials.
+            logger.warning(
+                f"Rejected invalid signaling message ({e.error_count()} errors)"
             )
-        elif msg_type == "ice-candidate":
-            await self._handle_ice_candidate(payload, connection_key)
-        elif msg_type == "renegotiate":
-            await self._handle_renegotiation(ws, payload, connection_key)
+            await self._send(ws, error_message("Invalid signaling message"))
+            return
+
+        match message:
+            case OfferMessage():
+                await self._handle_offer(ws, message.payload, session)
+            case IceCandidateMessage():
+                await self._handle_ice_candidate(
+                    message.payload, session.connection_key
+                )
+            case RenegotiateMessage():
+                await self._handle_renegotiation(
+                    ws, message.payload, session.connection_key
+                )
 
     async def _handle_offer(
-        self,
-        ws: WebSocket,
-        payload: dict,
-        workflow_id: int,
-        workflow_run_id: int,
-        user: UserModel,
-        organization_id: int,
-        connection_key: str,
-        enforce_call_concurrency: bool,
-        call_concurrency_source: str = "webrtc",
-        allow_client_context_vars: bool = True,
+        self, ws: WebSocket, payload: OfferPayload, session: SignalingSession
     ):
         """Handle offer message and create answer with ICE trickling."""
-        pc_id = payload.get("pc_id")
-        sdp = payload.get("sdp")
-        type_ = payload.get("type")
+        pc_id = payload.pc_id
+        workflow_run_id = session.workflow_run_id
+        organization_id = session.organization_id
+        user = session.user
         call_context_vars = (
-            payload.get("call_context_vars", {}) if allow_client_context_vars else {}
+            (payload.call_context_vars or {})
+            if session.allow_client_context_vars
+            else {}
         )
-
-        if not pc_id or not sdp or not type_:
-            await ws.send_json(
-                {
-                    "type": "error",
-                    "payload": {"message": "Missing offer fields"},
-                }
-            )
-            return
 
         # Set run context for logging and tracing. org_id must be set before
         # pc.initialize() so that aiortc's internal tasks inherit it.
         set_current_run_id(workflow_run_id)
         set_current_org_id(organization_id)
 
-        # Check Dograh quota before initiating the call (apply per-workflow
-        # model_overrides so we evaluate the keys this workflow will use).
-        quota_result = await authorize_workflow_run_start(
-            workflow_id=workflow_id,
-            organization_id=organization_id,
-            workflow_run_id=workflow_run_id,
-            actor_user=user,
-        )
-        if not quota_result.has_quota:
-            # Send error response for quota issues
-            await ws.send_json(
-                {
-                    "type": "error",
-                    "payload": {
-                        "error_type": quota_result.error_code,
-                        "message": quota_result.error_message,
-                    },
-                }
+        # Renegotiating a live connection is not a new call start, so it skips
+        # the quota check (an extra DB/network round trip on the hot path).
+        if pc_id not in self._peer_connections:
+            # Check Dograh quota before initiating the call (apply per-workflow
+            # model_overrides so we evaluate the keys this workflow will use).
+            quota_result = await authorize_workflow_run_start(
+                workflow_id=session.workflow_id,
+                organization_id=organization_id,
+                workflow_run_id=workflow_run_id,
+                actor_user=user,
             )
-            return
+            if not quota_result.has_quota:
+                await self._send(
+                    ws,
+                    error_message(
+                        quota_result.error_message, error_type=quota_result.error_code
+                    ),
+                )
+                return
 
         if pc_id in self._peer_connections:
-            if self._peer_connection_owners.get(pc_id) != connection_key:
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "payload": {"message": "Peer connection already owned"},
-                    }
-                )
+            if self._peer_connection_owners.get(pc_id) != session.connection_key:
+                await self._send(ws, error_message("Peer connection already owned"))
                 return
 
             # Reuse existing connection
             logger.info(f"Reusing existing connection for pc_id: {pc_id}")
             pc = self._peer_connections[pc_id]
-            await pc.renegotiate(sdp=sdp, type=type_, restart_pc=False)
+            await pc.renegotiate(sdp=payload.sdp, type=payload.type, restart_pc=False)
+            await self._send(ws, self._answer_message(pc, pc_id))
+            return
 
-            # Send updated answer
-            answer = pc.get_answer()
-            await ws.send_json(
-                {
-                    "type": "answer",
-                    "payload": {
-                        "sdp": filter_outbound_sdp(answer["sdp"]),
-                        "type": "answer",
-                        "pc_id": pc_id,
-                    },
-                }
+        # A client that re-offers after its call ended asks us to start a
+        # run that is already over — the run id is fixed by the page the
+        # offer came from. The pipeline refuses such a run deep inside a
+        # detached task, where the refusal reaches neither this handler nor
+        # the client, so the caller would otherwise receive a valid answer
+        # for a call that never runs. Refuse at the signalling boundary
+        # instead, before a concurrency slot is taken.
+        workflow_run = await db_client.get_workflow_run(
+            workflow_run_id, organization_id=organization_id
+        )
+        if workflow_run is not None and workflow_run.is_completed:
+            logger.info(f"Rejecting offer for completed workflow run {workflow_run_id}")
+            await self._send(
+                ws,
+                error_message(
+                    "This test run has already finished. "
+                    "Start a new test to call the agent again.",
+                    error_type="workflow_run_already_completed",
+                ),
             )
-        else:
-            # A client that re-offers after its call ended asks us to start a
-            # run that is already over — the run id is fixed by the page the
-            # offer came from. The pipeline refuses such a run deep inside a
-            # detached task, where the refusal reaches neither this handler nor
-            # the client, so the caller would otherwise receive a valid answer
-            # for a call that never runs. Refuse at the signalling boundary
-            # instead, before a concurrency slot is taken.
-            workflow_run = await db_client.get_workflow_run(
-                workflow_run_id, organization_id=organization_id
-            )
-            if workflow_run is not None and workflow_run.is_completed:
-                logger.info(
-                    f"Rejecting offer for completed workflow run {workflow_run_id}"
+            return
+
+        concurrency_slot = None
+        concurrency_bound = False
+        pipeline_started = False
+        pc = None
+        if session.enforce_call_concurrency:
+            try:
+                concurrency_slot = await call_concurrency.acquire_org_slot(
+                    organization_id,
+                    source=session.call_concurrency_source,
+                    timeout=0,
                 )
-                await ws.send_json(
-                    {
-                        "type": "error",
-                        "payload": {
-                            "error_type": "workflow_run_already_completed",
-                            "message": (
-                                "This test run has already finished. "
-                                "Start a new test to call the agent again."
-                            ),
-                        },
-                    }
+                await call_concurrency.bind_workflow_run(
+                    concurrency_slot,
+                    workflow_run_id,
+                )
+                concurrency_bound = True
+            except CallConcurrencyLimitError:
+                await self._send(
+                    ws,
+                    error_message(
+                        "Concurrent call limit reached",
+                        error_type="concurrency_limit_exceeded",
+                    ),
+                )
+                return
+            except WorkflowRunSlotAlreadyBoundError:
+                await self._send(
+                    ws,
+                    error_message(
+                        "Workflow run already has an active call",
+                        error_type="workflow_run_already_active",
+                    ),
                 )
                 return
 
-            concurrency_slot = None
-            concurrency_bound = False
-            pipeline_started = False
-            pc = None
-            if enforce_call_concurrency:
+        # Create new connection using correct SmallWebRTC API
+        # Generate ICE servers with time-limited TURN credentials for this user
+        try:
+            user_ice_servers = get_ice_servers(user_id=str(user.id))
+            pc = SmallWebRTCConnection(
+                ice_servers=user_ice_servers,
+                connection_timeout_secs=PEER_CONNECTION_TIMEOUT_SECS,
+            )
+            # Set the pc_id before initialization so it's available in get_answer()
+            pc._pc_id = pc_id
+
+            # Initialize connection with offer
+            await pc.initialize(sdp=payload.sdp, type=payload.type)
+
+            # Store peer connection using client's pc_id
+            self._track_peer_connection(session.connection_key, pc_id, pc)
+
+            # Register WebSocket sender for real-time feedback
+            async def ws_sender(message: dict):
+                if ws.application_state == WebSocketState.CONNECTED:
+                    await ws.send_json(message)
+
+            register_ws_sender(workflow_run_id, ws_sender)
+
+            # Setup closed handler
+            @pc.event_handler("closed")
+            async def handle_disconnected(
+                webrtc_connection: SmallWebRTCConnection,
+            ):
+                logger.info(f"PeerConnection closed: {webrtc_connection.pc_id}")
+                owner_connection_id = self._forget_peer_connection(
+                    webrtc_connection.pc_id
+                )
+                if owner_connection_id == session.connection_key:
+                    await self._notify_call_ended_and_close_websocket(
+                        ws,
+                        workflow_run_id,
+                        webrtc_connection.pc_id,
+                        reason="peer_connection_closed",
+                    )
+
+            # Start pipeline in background
+            pipeline_task = asyncio.create_task(
+                run_pipeline_smallwebrtc(
+                    pc,
+                    session.workflow_id,
+                    workflow_run_id,
+                    user.id,
+                    call_context_vars,
+                    user_provider_id=str(user.provider_id),
+                    organization_id=organization_id,
+                )
+            )
+            self._pipeline_tasks.add(pipeline_task)
+            pipeline_task.add_done_callback(
+                lambda task: self._on_pipeline_task_done(task, workflow_run_id)
+            )
+            pipeline_started = True
+
+            # Send answer immediately (ICE candidates will be sent separately via trickling)
+            await self._send(ws, self._answer_message(pc, pc_id))
+        except Exception:
+            if pc is not None:
+                # Close the peer connection whether or not the pipeline
+                # started, otherwise a failed initialize() leaks it.
+                self._forget_peer_connection(pc_id)
                 try:
-                    concurrency_slot = await call_concurrency.acquire_org_slot(
-                        organization_id,
-                        source=call_concurrency_source,
-                        timeout=0,
-                    )
-                    await call_concurrency.bind_workflow_run(
-                        concurrency_slot,
-                        workflow_run_id,
-                    )
-                    concurrency_bound = True
-                except CallConcurrencyLimitError:
-                    await ws.send_json(
-                        {
-                            "type": "error",
-                            "payload": {
-                                "error_type": "concurrency_limit_exceeded",
-                                "message": "Concurrent call limit reached",
-                            },
-                        }
-                    )
-                    return
-                except WorkflowRunSlotAlreadyBoundError:
-                    await ws.send_json(
-                        {
-                            "type": "error",
-                            "payload": {
-                                "error_type": "workflow_run_already_active",
-                                "message": "Workflow run already has an active call",
-                            },
-                        }
-                    )
-                    return
-
-            # Create new connection using correct SmallWebRTC API
-            # Generate ICE servers with time-limited TURN credentials for this user
-            try:
-                user_ice_servers = get_ice_servers(user_id=str(user.id))
-                pc = SmallWebRTCConnection(
-                    ice_servers=user_ice_servers, connection_timeout_secs=60
-                )
-                # Set the pc_id before initialization so it's available in get_answer()
-                pc._pc_id = pc_id
-
-                # Initialize connection with offer
-                await pc.initialize(sdp=sdp, type=type_)
-
-                # Store peer connection using client's pc_id
-                self._track_peer_connection(connection_key, pc_id, pc)
-
-                # Register WebSocket sender for real-time feedback
-                async def ws_sender(message: dict):
-                    if ws.application_state == WebSocketState.CONNECTED:
-                        await ws.send_json(message)
-
-                register_ws_sender(workflow_run_id, ws_sender)
-
-                # Setup closed handler
-                @pc.event_handler("closed")
-                async def handle_disconnected(
-                    webrtc_connection: SmallWebRTCConnection,
-                ):
-                    logger.info(f"PeerConnection closed: {webrtc_connection.pc_id}")
-                    owner_connection_id = self._forget_peer_connection(
-                        webrtc_connection.pc_id
-                    )
-                    if owner_connection_id == connection_key:
-                        await self._notify_call_ended_and_close_websocket(
-                            ws,
-                            workflow_run_id,
-                            webrtc_connection.pc_id,
-                            reason="peer_connection_closed",
-                        )
-
-                # Start pipeline in background
-                pipeline_task = asyncio.create_task(
-                    run_pipeline_smallwebrtc(
-                        pc,
-                        workflow_id,
-                        workflow_run_id,
-                        user.id,
-                        call_context_vars,
-                        user_provider_id=str(user.provider_id),
-                        organization_id=organization_id,
-                    )
-                )
-                self._pipeline_tasks.add(pipeline_task)
-                pipeline_task.add_done_callback(
-                    lambda task: self._on_pipeline_task_done(task, workflow_run_id)
-                )
-                pipeline_started = True
-
-                # Get answer after initialization
-                answer = pc.get_answer()
-
-                # Send answer immediately (ICE candidates will be sent separately via trickling)
-                await ws.send_json(
-                    {
-                        "type": "answer",
-                        "payload": {
-                            "sdp": filter_outbound_sdp(answer["sdp"]),
-                            "type": answer["type"],
-                            "pc_id": answer["pc_id"],
-                        },
-                    }
-                )
-            except Exception:
-                if pipeline_started and pc is not None:
-                    try:
-                        await pc.disconnect()
-                    except Exception as e:
-                        logger.debug(f"Failed to disconnect failed offer pc: {e}")
-                elif concurrency_bound:
+                    await pc.disconnect()
+                except Exception as e:
+                    logger.debug(f"Failed to disconnect failed offer pc: {e}")
+            # Once the pipeline started it owns slot release.
+            if not pipeline_started:
+                if concurrency_bound:
                     await call_concurrency.release_workflow_run_slot(workflow_run_id)
                 elif concurrency_slot is not None:
                     await call_concurrency.release_slot(concurrency_slot)
-                raise
+            raise
 
-    async def _handle_ice_candidate(self, payload: dict, connection_key: str):
+    async def _handle_ice_candidate(
+        self, payload: IceCandidatePayload, connection_key: str
+    ):
         """Handle incoming ICE candidate from client.
 
         Uses SmallWebRTC's native ICE trickling support via add_ice_candidate().
@@ -755,12 +803,7 @@ class SignalingManager:
         consistent with SmallWebRTCRequestHandler.handle_patch_request().
         Candidates are filtered according to ICE_INBOUND_POLICY before being added.
         """
-        pc_id = payload.get("pc_id")
-        candidate_data = payload.get("candidate")
-
-        if not pc_id:
-            logger.warning("Received ICE candidate without pc_id")
-            return
+        pc_id = payload.pc_id
 
         pc = self._peer_connections.get(pc_id)
         if not pc:
@@ -770,63 +813,51 @@ class SignalingManager:
             logger.warning(f"Ignoring ICE candidate for unowned pc_id: {pc_id}")
             return
 
-        if candidate_data:
-            candidate_str = candidate_data.get("candidate", "")
-
-            if not _keep_candidate(candidate_str, ICE_INBOUND_POLICY):
-                logger.debug(
-                    f"Dropping inbound candidate per policy ({ICE_INBOUND_POLICY.value}): {candidate_str[:50]}..."
-                )
-                return
-
-            try:
-                # Parse the ICE candidate using aiortc's parser (same as SmallWebRTCRequestHandler)
-                candidate = candidate_from_sdp(candidate_str)
-                candidate.sdpMid = candidate_data.get("sdpMid")
-                candidate.sdpMLineIndex = candidate_data.get("sdpMLineIndex")
-
-                await pc.add_ice_candidate(candidate)
-                logger.debug(f"Added ICE candidate for pc_id: {pc_id}")
-            except Exception as e:
-                logger.error(f"Failed to add ICE candidate: {e}")
-        else:
+        candidate_data = payload.candidate
+        if candidate_data is None or not candidate_data.candidate:
             logger.debug(f"End of ICE candidates for pc_id: {pc_id}")
+            return
 
-    async def _handle_renegotiation(
-        self, ws: WebSocket, payload: dict, connection_key: str
-    ):
-        """Handle renegotiation request."""
-        pc_id = payload.get("pc_id")
-        sdp = payload.get("sdp")
-        type_ = payload.get("type")
-        restart_pc = payload.get("restart_pc", False)
+        candidate_str = candidate_data.candidate
+        candidate = _parse_candidate(candidate_str)
+        if candidate is None:
+            logger.warning(f"Ignoring malformed ICE candidate for pc_id: {pc_id}")
+            return
 
-        if not pc_id or pc_id not in self._peer_connections:
-            await ws.send_json(
-                {"type": "error", "payload": {"message": "Peer connection not found"}}
+        if not _keep_candidate(candidate_str, ICE_INBOUND_POLICY):
+            logger.debug(
+                f"Dropping inbound candidate per policy ({ICE_INBOUND_POLICY.value}): {candidate_str[:50]}..."
             )
             return
-        if self._peer_connection_owners.get(pc_id) != connection_key:
-            await ws.send_json(
-                {"type": "error", "payload": {"message": "Peer connection not found"}}
-            )
+
+        try:
+            candidate.sdpMid = candidate_data.sdpMid
+            candidate.sdpMLineIndex = candidate_data.sdpMLineIndex
+
+            await pc.add_ice_candidate(candidate)
+            logger.debug(f"Added ICE candidate for pc_id: {pc_id}")
+        except Exception as e:
+            logger.error(f"Failed to add ICE candidate: {e}")
+
+    async def _handle_renegotiation(
+        self, ws: WebSocket, payload: RenegotiatePayload, connection_key: str
+    ):
+        """Handle renegotiation request."""
+        pc_id = payload.pc_id
+
+        # Unknown and not-owned look the same to the caller on purpose.
+        if (
+            pc_id not in self._peer_connections
+            or self._peer_connection_owners.get(pc_id) != connection_key
+        ):
+            await self._send(ws, error_message("Peer connection not found"))
             return
 
         pc = self._peer_connections[pc_id]
-        await pc.renegotiate(sdp=sdp, type=type_, restart_pc=restart_pc)
-
-        # Send updated answer
-        answer = pc.get_answer()
-        await ws.send_json(
-            {
-                "type": "answer",
-                "payload": {
-                    "sdp": filter_outbound_sdp(answer["sdp"]),
-                    "type": "answer",
-                    "pc_id": pc_id,  # Use the client's pc_id
-                },
-            }
+        await pc.renegotiate(
+            sdp=payload.sdp, type=payload.type, restart_pc=payload.restart_pc
         )
+        await self._send(ws, self._answer_message(pc, pc_id))
 
 
 # Create singleton instance

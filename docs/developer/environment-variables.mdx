@@ -137,6 +137,7 @@ Presigned URLs point at `S3_ENDPOINT_URL`, so that host must be reachable from t
 | `TURN_TLS_PORT` | `5349` | TURN server TLS port |
 | `TURN_SECRET` | `null` | **Required for WebRTC.** Shared secret for TURN credential generation |
 | `TURN_CREDENTIAL_TTL` | `86400` | TURN credential validity in seconds (default: 24h) |
+| `STUN_SERVER_URL` | `stun:stun.l.google.com:19302` | STUN server used by both the server and the browser. Set to an empty string to disable STUN, e.g. when the server has a public interface address and the server-side lookup only adds call-start latency. |
 | `FORCE_TURN_RELAY` | `false` | Diagnostic flag. When `true`, restricts ICE to relay-only candidates on both server (SDP filter) and browser (`iceTransportPolicy: 'relay'`). Use to verify TURN connectivity end-to-end — calls fail cleanly if TURN is misconfigured instead of silently falling back to a direct path. |
 
 ---

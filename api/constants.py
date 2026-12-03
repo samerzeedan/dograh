@@ -56,13 +56,25 @@ SERVER_IP = os.getenv("SERVER_IP", "")
 BACKEND_API_ENDPOINT = (
     os.getenv("BACKEND_API_ENDPOINT") or PUBLIC_BASE_URL or "http://localhost:8000"
 )
+
+
 # Where to read a Cloudflare quick tunnel's public URL when BACKEND_API_ENDPOINT
 # is not publicly reachable. The default is the compose service; an API running
 # on the host points this at a local metrics port, or sets it empty to skip the
 # lookup when no tunnel runs.
-CLOUDFLARED_METRICS_URL = os.getenv(
-    "CLOUDFLARED_METRICS_URL", "http://cloudflared:2000/metrics"
-)
+def _cloudflared_metrics_url() -> str:
+    # An explicit empty value means "no tunnel"; do not replace it with the default.
+    if "CLOUDFLARED_METRICS_URL" in os.environ:
+        return os.environ["CLOUDFLARED_METRICS_URL"]
+    # Compose does not set this and relies on the cloudflared service name.
+    # On the host that name does not resolve, and the failed lookup stalls
+    # every /health (the UI calls it on each navigation) for several seconds.
+    if os.path.exists("/.dockerenv"):
+        return "http://cloudflared:2000/metrics"
+    return ""
+
+
+CLOUDFLARED_METRICS_URL = _cloudflared_metrics_url()
 UI_APP_URL = os.getenv("UI_APP_URL", "http://localhost:3010")
 
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -283,6 +295,22 @@ TURN_CREDENTIAL_TTL = int(os.getenv("TURN_CREDENTIAL_TTL", "86400"))
 # verifying TURN connectivity end-to-end; expect connection failures if
 # TURN is misconfigured or unreachable.
 FORCE_TURN_RELAY = os.getenv("FORCE_TURN_RELAY", "false").lower() == "true"
+# STUN server used by both the server and the browser for server-reflexive
+# candidates. Set to an empty string to disable STUN, e.g. for a server with a
+# public interface address, where the server-side lookup only adds latency.
+STUN_SERVER_URL = os.getenv("STUN_SERVER_URL", "stun:stun.l.google.com:19302")
+
+# Gemini Live server-side end-of-speech detection. The model starts answering
+# only after this much silence, so it is the floor of every reply's latency.
+# Lower is snappier but may cut off callers who pause mid-sentence.
+# 0 keeps Gemini's own default.
+GEMINI_LIVE_SILENCE_DURATION_MS = int(
+    os.getenv("GEMINI_LIVE_SILENCE_DURATION_MS", "400")
+)
+# true asks Gemini to treat the end of speech eagerly (faster hand-off).
+GEMINI_LIVE_EAGER_END_OF_SPEECH = (
+    os.getenv("GEMINI_LIVE_EAGER_END_OF_SPEECH", "true").lower() == "true"
+)
 
 # OSS Email/Password Auth
 OSS_JWT_SECRET = os.getenv("OSS_JWT_SECRET", "change-me-in-production")

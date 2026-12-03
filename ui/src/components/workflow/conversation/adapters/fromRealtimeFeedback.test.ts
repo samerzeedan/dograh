@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import type { RealtimeFeedbackEvent, TtfbKind } from "../types";
-import { conversationItemsFromRealtimeFeedbackEvents, isLlmTtfb } from "./fromRealtimeFeedback";
+import type { RealtimeFeedbackEvent, RealtimeFeedbackMessage, TtfbKind } from "../types";
+import {
+    appendLiveBotText,
+    appendLiveLlmTtfb,
+    conversationItemsFromLiveFeedback,
+    conversationItemsFromRealtimeFeedbackEvents,
+    finalizeOpenBotBubbles,
+    isLlmTtfb,
+} from "./fromRealtimeFeedback";
 
 const timestamp = "2026-09-23T10:00:00.000Z";
 
@@ -41,6 +48,57 @@ describe("reasoning delay", () => {
         expect(isLlmTtfb(undefined)).toBe(true);
         expect(isLlmTtfb("stt")).toBe(false);
         expect(isLlmTtfb("tts")).toBe(false);
+    });
+});
+
+describe("one spoken turn stays one bubble", () => {
+    const stamp = "2026-12-02T11:21:26.000Z";
+    const bot = (id: string, text: string): RealtimeFeedbackMessage => ({
+        id, type: "bot-text", text, final: false, timestamp: stamp,
+    });
+    const ttfb = (id: string, seconds: number): RealtimeFeedbackMessage => ({
+        id, type: "ttfb-metric", text: `${seconds * 1000}ms`, ttfbSeconds: seconds, timestamp: stamp,
+    });
+
+    it("keeps phrases on one bubble when a TTFB metric arrives between them", () => {
+        const started = appendLiveBotText([], bot("bot-1", "أهلاً بك في مطعم"));
+        const during = appendLiveLlmTtfb(started, ttfb("ttfb-mid", 2.472));
+        const continued = appendLiveBotText(during, bot("bot-2", "موصلي، كيف بقدر أخدمك اليوم؟"));
+        const finished = finalizeOpenBotBubbles(continued);
+
+        expect(finished.filter((message) => message.type === "bot-text")).toEqual([
+            expect.objectContaining({
+                text: "أهلاً بك في مطعم موصلي، كيف بقدر أخدمك اليوم؟",
+                final: true,
+            }),
+        ]);
+        expect(conversationItemsFromLiveFeedback(finished)).toEqual([
+            expect.objectContaining({
+                role: "assistant",
+                text: "أهلاً بك في مطعم موصلي، كيف بقدر أخدمك اليوم؟",
+                final: true,
+            }),
+        ]);
+    });
+
+    it("still shows a TTFB that arrived before the turn as reasoning delay", () => {
+        const waiting = appendLiveLlmTtfb([], ttfb("ttfb-before", 0.831));
+        const spoken = appendLiveBotText(waiting, bot("bot-1", "تمام، تحب"));
+        const items = conversationItemsFromLiveFeedback(finalizeOpenBotBubbles(spoken));
+
+        expect(items).toEqual([
+            expect.objectContaining({ role: "assistant", reasoningDurationMs: 831, final: true }),
+        ]);
+    });
+
+    it("finalizes every open bot bubble when speaking stops", () => {
+        const messages = finalizeOpenBotBubbles([
+            bot("bot-1", "أهلاً بك في مطعم"),
+            ttfb("ttfb-mid", 2.472),
+            bot("bot-2", "موصلي"),
+        ]);
+
+        expect(messages.filter((message) => message.type === "bot-text").every((message) => message.final)).toBe(true);
     });
 });
 

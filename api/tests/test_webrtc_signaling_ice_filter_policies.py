@@ -106,11 +106,26 @@ def test_get_ice_servers_omits_public_stun_in_relay_only_mode(monkeypatch):
 
 
 def test_get_ice_servers_keeps_public_stun_when_not_relay_only(monkeypatch):
-    # Unchanged behaviour off the relay-only path.
+    # Unchanged behaviour off the relay-only path for a public deployment.
     monkeypatch.setattr(webrtc_signaling, "FORCE_TURN_RELAY", False)
     monkeypatch.setattr(webrtc_signaling, "ENABLE_COTURN", False)
+    monkeypatch.setattr(
+        webrtc_signaling, "BACKEND_API_ENDPOINT", "https://voice.example.com"
+    )
 
     assert _urls(webrtc_signaling.get_ice_servers()) == ["stun:stun.l.google.com:19302"]
+
+
+def test_get_ice_servers_skips_public_stun_for_a_local_backend(monkeypatch):
+    # The Google STUN query times out at 5s during candidate gathering, which
+    # delays every local Test Audio click. Host candidates connect on their own.
+    monkeypatch.setattr(webrtc_signaling, "FORCE_TURN_RELAY", False)
+    monkeypatch.setattr(webrtc_signaling, "ENABLE_COTURN", False)
+    monkeypatch.setattr(
+        webrtc_signaling, "BACKEND_API_ENDPOINT", "http://localhost:8000"
+    )
+
+    assert webrtc_signaling.get_ice_servers() == []
 
 
 def test_get_ice_servers_relay_only_without_turn_returns_no_servers(monkeypatch):

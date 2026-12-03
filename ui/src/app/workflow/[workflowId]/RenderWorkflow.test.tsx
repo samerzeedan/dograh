@@ -217,20 +217,24 @@ it.each([
 ])('keeps the editor view in the URL (%s)', (query, view, next) => {
     mocks.query = query;
     mocks.versions.mockResolvedValue({ data: [version(20, 'draft')] });
+    const replaceState = vi.spyOn(window.history, 'replaceState');
     render(<RenderWorkflow workflowId={12} initialWorkflowName="Agent" initialVersionNumber={20} initialVersionStatus="draft" user={{ id: '1' }} />);
 
     fireEvent.click(screen.getByRole('button', { name: `View: ${view}` }));
 
-    expect(mocks.replace).toHaveBeenCalledWith(next, { scroll: false });
+    expect(replaceState).toHaveBeenCalledWith(expect.anything(), '', next);
+    expect(mocks.replace).not.toHaveBeenCalled();
 });
 
 it.each(['source=campaign', 'source=campaign&view=recordings'])('rewrites a URL without a known view to the canvas (%s)', query => {
     mocks.query = query;
     mocks.versions.mockResolvedValue({ data: [version(20, 'draft')] });
+    const replaceState = vi.spyOn(window.history, 'replaceState');
     render(<RenderWorkflow workflowId={12} initialWorkflowName="Agent" initialVersionNumber={20} initialVersionStatus="draft" user={{ id: '1' }} />);
 
     expect(screen.getByRole('button', { name: 'View: canvas' })).toBeTruthy();
-    expect(mocks.replace).toHaveBeenCalledWith('/workflow/12?source=campaign&view=canvas', { scroll: false });
+    expect(replaceState).toHaveBeenCalledWith(expect.anything(), '', '/workflow/12?source=campaign&view=canvas');
+    expect(mocks.replace).not.toHaveBeenCalled();
 });
 
 it('blocks canvas edits and saves during a builder run, then restores editing', () => {

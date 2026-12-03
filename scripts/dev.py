@@ -76,6 +76,13 @@ INFRA_PORTS = {
 }
 PG_USER = PG_PASSWORD = "postgres"
 REDIS_PASSWORD = "redissecret"
+# Host the app uses to reach the compose services (Postgres, Redis, MinIO). The
+# literal loopback address, not "localhost": on Windows "localhost" resolves
+# IPv6-first and the refused ::1 attempt plus the lookup add seconds to every new
+# connection (measured: ~2.3s cold / ~4.6s for 5 parallel connections, against
+# ~0.2s with 127.0.0.1). A page load fans out parallel API calls, so the pool
+# opens several connections at once. Browser-facing URLs keep "localhost".
+SERVICE_HOST = "127.0.0.1"
 REDIS_DATABASES = 64  # must match --databases in docker-compose-local.yaml
 
 API_BASE_PORT = 8000
@@ -105,7 +112,12 @@ def _c(code: str, s: str) -> str:
 
 
 def say(msg: str = "") -> None:
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except UnicodeEncodeError:
+        # A redirected Windows console (cp1252) cannot encode the status glyphs.
+        encoding = sys.stdout.encoding or "ascii"
+        print(msg.encode(encoding, "replace").decode(encoding), flush=True)
 
 
 def step(msg: str) -> None:
@@ -188,7 +200,12 @@ def run(cmd, *, cwd=ROOT, env=None, check=True, capture=False, quiet=False):
     """Run a command. Streams output unless capture/quiet."""
     kw = {"cwd": str(cwd), "env": env}
     if capture or quiet:
-        kw.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        kw.update(
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
     p = subprocess.run([str(c) for c in cmd], **kw)
     if check and p.returncode != 0:
         tail = ""
@@ -200,7 +217,11 @@ def run(cmd, *, cwd=ROOT, env=None, check=True, capture=False, quiet=False):
 
 def out(cmd, *, cwd=ROOT) -> str:
     p = subprocess.run(
-        [str(c) for c in cmd], cwd=str(cwd), capture_output=True, text=True
+        [str(c) for c in cmd],
+        cwd=str(cwd),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return p.stdout.strip() if p.returncode == 0 else ""
 
@@ -284,6 +305,18 @@ def pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def taskkill_tree(pid: int) -> None:
+    """Hard-stop `pid` and every descendant (Windows).
+
+    os.kill(pid, SIGTERM) on Windows is TerminateProcess on that single process.
+    A supervisor stopped that way never runs its own shutdown, so its api, arq,
+    campaigns, ari and ui children are orphaned: they keep their ports, their
+    file watchers and their database connections, and the next `up` has to move
+    to the next free port. taskkill /T walks the whole tree instead.
+    """
+    subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
 
 
 def is_remote_session() -> bool:
@@ -426,7 +459,9 @@ def runtime() -> Runtime:
     for cli in [want] if want else ["docker", "podman"]:
         if not shutil.which(cli):
             continue
-        info = subprocess.run([cli, "info"], capture_output=True, text=True)
+        info = subprocess.run(
+            [cli, "info"], capture_output=True, encoding="utf-8", errors="replace"
+        )
         if info.returncode != 0:
             hint = (
                 "start the Podman machine: `podman machine start`"
@@ -788,12 +823,13 @@ def sync_env(
 
     managed(
         "DATABASE_URL",
-        f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@localhost:{pg}/{ident['db']}",
+        f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@{SERVICE_HOST}:{pg}/{ident['db']}",
     )
     managed(
-        "REDIS_URL", f"redis://:{REDIS_PASSWORD}@localhost:{rd}/{ident['redis_db']}"
+        "REDIS_URL",
+        f"redis://:{REDIS_PASSWORD}@{SERVICE_HOST}:{rd}/{ident['redis_db']}",
     )
-    managed("MINIO_ENDPOINT", f"localhost:{mn}")
+    managed("MINIO_ENDPOINT", f"{SERVICE_HOST}:{mn}")
     managed("MINIO_PUBLIC_ENDPOINT", f"http://localhost:{mn}")
     managed("BACKEND_API_ENDPOINT", api_url)
     managed("UI_APP_URL", ui_url)
@@ -822,11 +858,11 @@ def sync_env(
     tupd = {"UI_APP_URL": ui_url, "MINIO_PUBLIC_ENDPOINT": f"http://localhost:{mn}"}
     if _is_local_url(t.get("DATABASE_URL")):
         tupd["DATABASE_URL"] = (
-            f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@localhost:{pg}/{ident['test_db']}"
+            f"postgresql+asyncpg://{PG_USER}:{PG_PASSWORD}@{SERVICE_HOST}:{pg}/{ident['test_db']}"
         )
     if _is_local_url(t.get("REDIS_URL")):
         tupd["REDIS_URL"] = (
-            f"redis://:{REDIS_PASSWORD}@localhost:{rd}/{ident['redis_db']}"
+            f"redis://:{REDIS_PASSWORD}@{SERVICE_HOST}:{rd}/{ident['redis_db']}"
         )
     changed += write_env_keys(API_ENV_TEST, tupd)
 
@@ -1255,7 +1291,10 @@ def download(url: str, dst: Path) -> None:
         dst.unlink(missing_ok=True)
         die(f"could not download {url}: {reason}")
     p = subprocess.run(
-        [curl, "-fsSL", "-o", str(dst), url], capture_output=True, text=True
+        [curl, "-fsSL", "-o", str(dst), url],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if p.returncode != 0:
         dst.unlink(missing_ok=True)
@@ -1352,10 +1391,7 @@ class Proc:
             return
         try:
             if IS_WIN:
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(self.p.pid)],
-                    capture_output=True,
-                )
+                taskkill_tree(self.p.pid)
             else:
                 os.killpg(self.p.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -1463,7 +1499,11 @@ def build_procs(ident: dict, env: dict, ui_env_over: dict) -> list[Proc]:
     watch = [py, "-m", "watchfiles", "--filter", "python"]
     # watchfiles splits its command string without quoting on Windows, so a
     # path with spaces would break there; the venv is first on PATH anyway.
-    wpy = "python" if IS_WIN else py
+    # A bare "python" is resolved with the parent's PATH on Windows, not the
+    # venv-first PATH passed to the child, and can pick a Python without the
+    # project's packages (arq then dies with "No module named arq"). Use the
+    # venv interpreter's full path whenever it has no spaces to split on.
+    wpy = "python" if IS_WIN and " " in py else py
     roots = ["api", "pipecat/src"]
     ui_env = os.environ.copy()
     ui_env.update({"UI_PORT": str(ident["ui_port"]), "PORT": str(ident["ui_port"])})
@@ -1474,7 +1514,7 @@ def build_procs(ident: dict, env: dict, ui_env_over: dict) -> list[Proc]:
             [
                 py,
                 "-m",
-                "uvicorn",
+                "api.run",
                 "api.app:app",
                 "--host",
                 "0.0.0.0",
@@ -1558,7 +1598,11 @@ def _pids_with_children() -> set[int] | None:
         return None
     try:
         txt = subprocess.run(
-            ["ps", "-A", "-o", "ppid=,stat="], capture_output=True, text=True, timeout=5
+            ["ps", "-A", "-o", "ppid=,stat="],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1953,12 +1997,19 @@ def cmd_down(args) -> int:
     s = _state()
     if s and pid_alive(s.get("pid")):
         try:
-            os.kill(s["pid"], signal.SIGTERM)
+            if IS_WIN:
+                # No graceful signal exists here, so take the whole tree down.
+                taskkill_tree(s["pid"])
+            else:
+                os.kill(s["pid"], signal.SIGTERM)
         except ProcessLookupError:
             pass
         deadline = time.time() + 15
         while pid_alive(s["pid"]) and time.time() < deadline:
             time.sleep(0.2)
+        if IS_WIN:
+            # The supervisor was killed, so it never got to remove its own state.
+            STATE_FILE.unlink(missing_ok=True)
         ok(f"stopped checkout '{s.get('slug')}'")
     else:
         for name, pid in (s.get("procs") or {}).items():

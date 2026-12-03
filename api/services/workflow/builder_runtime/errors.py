@@ -9,7 +9,11 @@ from api.errors.mps import MPS_UNAVAILABLE_PUBLIC_MESSAGE
 
 class BuilderModelError(HTTPException):
     def __init__(
-        self, failure: DograhFailure, *, upstream_status_code: int | None = None
+        self,
+        failure: DograhFailure,
+        *,
+        upstream_status_code: int | None = None,
+        public_message: str | None = None,
     ) -> None:
         status_code = 503
         message = MPS_UNAVAILABLE_PUBLIC_MESSAGE
@@ -36,6 +40,8 @@ class BuilderModelError(HTTPException):
                 "Dograh's model service (MPS) rejected the builder request "
                 f"(HTTP {upstream_status_code})."
             )
+        if public_message:
+            message = public_message
         super().__init__(status_code=status_code, detail=message)
         self.error_code = failure.code
         self.retryable = failure.retryable

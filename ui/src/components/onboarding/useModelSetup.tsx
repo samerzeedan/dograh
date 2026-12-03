@@ -3,6 +3,7 @@
 import posthog from 'posthog-js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { getDefaultModelConfiguration } from '@/client/sdk.gen';
 import { PostHogEvent } from '@/constants/posthog-events';
 import { useAppConfig } from '@/context/AppConfigContext';
 import { useDograhAccount } from '@/context/DograhAccountContext';
@@ -40,6 +41,16 @@ export function useModelSetup(source: 'builder' | 'call', enabled = true) {
     const ensureSetup = useCallback(async () => {
         if (!enabled || checking || resolve.current) return false;
         if (!needsSetup || (source === 'call' && dismissed)) return true;
+        // The builder can run on this organization's own chat provider. Dograh's
+        // hosted models stay optional in that case.
+        if (source === 'builder') {
+            try {
+                const configured = await getDefaultModelConfiguration();
+                if (configured.data?.model_configuration_uuid) return true;
+            } catch {
+                // Fall through to the setup dialog when the check cannot be made.
+            }
+        }
         posthog.capture(PostHogEvent.MODEL_SETUP_SHOWN, { dograh_status: dograh.status, source });
         setOpen(true);
         return new Promise<boolean>(done => { resolve.current = done; });

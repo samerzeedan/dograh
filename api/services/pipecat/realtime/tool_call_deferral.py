@@ -28,10 +28,15 @@ class WorkflowToolCallDeferral:
         self._collecting = False
         self.closed = False
         self.generation = 0
+        # A lone opening transition can arrive before the first audio frame.
+        # The response-start that follows belongs to that same generation, so
+        # it must not be treated as a new response that drops the call.
+        self._preserve_across_response_open = False
 
     def discard(self, reason: str, *, close: bool = False) -> None:
         self.closed |= close
         self.generation += 1
+        self._preserve_across_response_open = False
         for call in self.pending:
             self._discarded.add(call.tool_call_id)
             logger.info(
@@ -46,6 +51,10 @@ class WorkflowToolCallDeferral:
         self._collecting = False
 
     def begin_response(self, *, collecting: bool = False) -> None:
+        if self._preserve_across_response_open:
+            self._preserve_across_response_open = False
+            self._collecting = collecting
+            return
         self.discard("new_response")
         self._seen.clear()
         self._response_id = None
@@ -91,6 +100,7 @@ class WorkflowToolCallDeferral:
         *,
         speaking: bool,
         dispatch: Dispatch,
+        hold_for_opening_generation: bool = False,
     ) -> None:
         self._seen.update(call.tool_call_id for call in calls)
         ready = self.pending + list(calls)
@@ -119,12 +129,21 @@ class WorkflowToolCallDeferral:
         elif speaking and self.is_single_transition(ready):
             self.pending = ready
             self._dispatch = dispatch
-            logger.debug(
-                "{}: deferring transition {} [{}] until playback completes",
-                self.service,
-                ready[0].function_name,
-                ready[0].tool_call_id,
-            )
+            if hold_for_opening_generation:
+                self._preserve_across_response_open = True
+                logger.info(
+                    "{}: holding opening transition {} [{}] until the opening generation finishes",
+                    self.service,
+                    ready[0].function_name,
+                    ready[0].tool_call_id,
+                )
+            else:
+                logger.debug(
+                    "{}: deferring transition {} [{}] until playback completes",
+                    self.service,
+                    ready[0].function_name,
+                    ready[0].tool_call_id,
+                )
         elif ready:
             await dispatch(ready)
 

@@ -403,6 +403,22 @@ async def get_superuser(
     return user
 
 
+# Browsers cannot set headers on a WebSocket, so the access token is offered as
+# the Sec-WebSocket-Protocol entry that follows this marker:
+#   new WebSocket(url, [WS_AUTH_SUBPROTOCOL, accessToken])
+# That keeps the token out of the URL, and so out of access logs and referrers.
+WS_AUTH_SUBPROTOCOL = "dograh.bearer"
+
+
+def token_from_ws_subprotocols(websocket: WebSocket) -> str | None:
+    """Return the token offered after WS_AUTH_SUBPROTOCOL, if any."""
+    offered = websocket.scope.get("subprotocols") or []
+    if WS_AUTH_SUBPROTOCOL not in offered:
+        return None
+    token_index = offered.index(WS_AUTH_SUBPROTOCOL) + 1
+    return offered[token_index] if token_index < len(offered) else None
+
+
 async def get_user_ws(
     websocket: WebSocket,
     token: str = Query(None),
@@ -410,8 +426,10 @@ async def get_user_ws(
 ) -> UserModel:
     """
     WebSocket authentication dependency.
-    Uses token or api_key from query parameters for authentication.
+    Uses a token offered as a WebSocket subprotocol (browsers), or a token /
+    api_key query parameter (non-browser clients).
     """
+    token = token_from_ws_subprotocols(websocket) or token
     if not token and not api_key:
         await websocket.close(code=1008, reason="Missing authentication token")
         raise HTTPException(status_code=401, detail="Missing authentication token")

@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock('posthog-js', () => ({ default: { capture: mocks.capture } }));
+vi.mock('@/client/sdk.gen', () => ({
+    getDefaultModelConfiguration: vi.fn(async () => ({ data: { model_configuration_uuid: null } })),
+}));
 vi.mock('@/lib/auth', () => ({ useAuth: () => ({ user: { id: '1', organizationId: mocks.organizationId }, loading: false }) }));
 vi.mock('@/context/AppConfigContext', () => ({ useAppConfig: () => ({ config: { deploymentMode: mocks.deploymentMode } }) }));
 vi.mock('@/context/DograhAccountContext', () => ({ useDograhAccount: () => ({ status: mocks.status, refresh: mocks.refresh }) }));
@@ -58,7 +61,7 @@ it('still requires Dograh for the builder after the call prompt was skipped', as
     mocks.dismissed.add('model_setup_dismissed:1');
     render(<Action source="builder" />);
     fireEvent.click(screen.getByText('Try action'));
-    fireEvent.click(screen.getByText('Skip for now'));
+    fireEvent.click(await screen.findByText('Skip for now'));
     await waitFor(() => expect(mocks.cancelled).toHaveBeenCalledOnce());
     expect(mocks.proceed).not.toHaveBeenCalled();
 });
@@ -79,16 +82,16 @@ it('cannot close or navigate away through setup choices while waiting for approv
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.getByRole('dialog')).toBeTruthy();
-    for (const name of ['Skip for now', 'Add provider keys']) expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+    for (const name of ['Skip for now', 'Choose my LLM']) expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.proceed).not.toHaveBeenCalled();
 });
 
-it('routes to provider setup without starting a call', async () => {
+it('routes to your own LLM setup without starting a call', async () => {
     render(<Action />);
     fireEvent.click(screen.getByText('Try action'));
-    fireEvent.click(screen.getByText('Add provider keys'));
+    fireEvent.click(screen.getByText('Choose my LLM'));
     await waitFor(() => expect(mocks.cancelled).toHaveBeenCalledOnce());
-    expect(mocks.push).toHaveBeenCalledWith('/provider-connections/new');
+    expect(mocks.push).toHaveBeenCalledWith('/model-configurations/new');
     expect(mocks.markAction).not.toHaveBeenCalled();
     expect(mocks.proceed).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText('Try action'));

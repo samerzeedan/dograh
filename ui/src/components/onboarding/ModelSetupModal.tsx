@@ -75,13 +75,13 @@ export function ModelSetupModal({ open, reconnect, onConnected, onDone, onCancel
 
                 <section aria-labelledby="model-setup-own-keys" className="space-y-3 rounded-lg border p-4">
                     <div>
-                        <h3 id="model-setup-own-keys" className="font-medium">Your own provider keys</h3>
+                        <h3 id="model-setup-own-keys" className="font-medium">Use my own LLM</h3>
                         <p className="mt-1 text-sm text-muted-foreground">
-                            Use API keys from LLM, voice and transcription providers you already have.
-                            Build agents on the canvas without Dograh registration. The natural-language agent builder uses Dograh-managed services.
+                            Dograh can be unavailable. Choose your own language model on the next page and add that provider&apos;s API key.
+                            Voice and transcription use the same setup. You can change it later on the Models page.
                         </p>
                     </div>
-                    <Button variant="outline" disabled={pending} onClick={() => finish('own_keys', '/provider-connections/new')}>Add provider keys</Button>
+                    <Button disabled={pending} onClick={() => finish('own_keys', '/model-configurations/new')}>Choose my LLM</Button>
                 </section>
             </div>}
 

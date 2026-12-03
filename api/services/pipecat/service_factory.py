@@ -9,7 +9,11 @@ import aiohttp
 from fastapi import HTTPException
 from loguru import logger
 
-from api.constants import MPS_API_URL
+from api.constants import (
+    GEMINI_LIVE_EAGER_END_OF_SPEECH,
+    GEMINI_LIVE_SILENCE_DURATION_MS,
+    MPS_API_URL,
+)
 from api.errors.failure import (
     ErrorSource,
     annotate_failure_metadata,
@@ -1654,6 +1658,24 @@ def create_llm_service_from_provider(
 
 
 @_report_service_factory_failures(ErrorSource.LLM, config_section="realtime")
+def _gemini_live_vad_params():
+    """Server-side VAD tuning for Gemini Live; None keeps the provider default."""
+    from google.genai.types import EndSensitivity
+
+    from pipecat.services.google.gemini_live.llm import GeminiVADParams
+
+    if not GEMINI_LIVE_SILENCE_DURATION_MS and not GEMINI_LIVE_EAGER_END_OF_SPEECH:
+        return None
+    return GeminiVADParams(
+        silence_duration_ms=GEMINI_LIVE_SILENCE_DURATION_MS or None,
+        end_sensitivity=(
+            EndSensitivity.END_SENSITIVITY_HIGH
+            if GEMINI_LIVE_EAGER_END_OF_SPEECH
+            else None
+        ),
+    )
+
+
 def create_realtime_llm_service(user_config, audio_config: "AudioConfig"):
     """Create a realtime (speech-to-speech) LLM service that handles STT+LLM+TTS.
 
@@ -1816,6 +1838,7 @@ def create_realtime_llm_service(user_config, audio_config: "AudioConfig"):
         }
         if language:
             settings_kwargs["language"] = language
+        settings_kwargs["vad"] = _gemini_live_vad_params()
         return DograhGeminiLiveLLMService(
             api_key=api_key,
             settings=DograhGeminiLiveLLMService.Settings(**settings_kwargs),
@@ -1834,6 +1857,7 @@ def create_realtime_llm_service(user_config, audio_config: "AudioConfig"):
         }
         if language:
             settings_kwargs["language"] = language
+        settings_kwargs["vad"] = _gemini_live_vad_params()
         return DograhGeminiLiveVertexLLMService(
             credentials=credentials,
             project_id=project_id,

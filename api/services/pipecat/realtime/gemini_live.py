@@ -11,6 +11,8 @@ Layers Dograh engine integration quirks onto upstream-pristine
   reconnect (deferred until the bot turn ends if currently responding).
 - **Node-transition deferral.** A lone transition waits for playback;
   mixed batches run immediately and interruptions discard queued transitions.
+  A transition that arrives before any opening audio is answered immediately
+  so Gemini can speak, and the node change still waits until playback ends.
 - **Silent audio while muted.** The shared conversation mixin replaces muted
   caller audio while preserving Gemini's readiness and activity windows.
 - **TTSSpeakFrame as greeting trigger.** The engine queues a TTSSpeakFrame
@@ -38,6 +40,7 @@ from api.services.pipecat.realtime.conversation import (
 from api.services.pipecat.realtime.static_greeting import format_static_greeting_prompt
 from pipecat.frames.frames import (
     FunctionCallFromLLM,
+    FunctionCallResultFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
@@ -88,6 +91,9 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
         # presence alone cannot distinguish an initial connection from a
         # reconnect that needs history re-seeding.
         self._reconnecting_after_error: bool = False
+        # The greeting asks Gemini to speak before any audio frame exists.
+        # A transition tool in that window is part of the opening generation.
+        self._opening_generation_in_flight: bool = False
 
     # ------------------------------------------------------------------
     # Hooks from upstream GeminiLiveLLMService
@@ -97,6 +103,20 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
         # Hold the connection until the engine sets a system_instruction. This
         # lets pre-call fetch populate template variables first.
         return bool(self._settings.system_instruction)
+
+    async def _connect(self, session_resumption_handle: str | None = None):
+        # Early warm-connect may run before FrameProcessor.setup installs the
+        # pipeline TaskManager. Reuse an in-flight handshake instead of opening
+        # a second Live session from setup() or a duplicate settings update.
+        if self._session:
+            return
+        if self._connection_task and not self._connection_task.done():
+            return
+        if not getattr(self, "_task_manager", None):
+            from pipecat.utils.asyncio.task_manager import TaskManager
+
+            self._task_manager = TaskManager(loop=asyncio.get_running_loop())
+        await super()._connect(session_resumption_handle=session_resumption_handle)
 
     def _requires_node_transition_context_aggregation(self) -> bool:
         # A node transition replaces the current Gemini Live connection and
@@ -140,11 +160,69 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
                     self._transcription_grace_calls + function_calls_llm
                 )
             await self.cancel_task(task)
+        speaking = self._bot_is_responding or self._workflow_bot_is_speaking
         await self._workflow_tool_deferral.submit(
             function_calls_llm,
-            speaking=self._bot_is_responding or self._workflow_bot_is_speaking,
+            speaking=speaking or self._opening_generation_in_flight,
             dispatch=self._dispatch_workflow_tool_calls,
+            hold_for_opening_generation=(
+                self._opening_generation_in_flight and not speaking
+            ),
         )
+        # Gemini will not emit audio while a blocking tool call is unanswered.
+        # Returning one here does not run the transition, so the session stays
+        # up until the opening line has been spoken.
+        if self._opening_generation_in_flight and not speaking:
+            await self._answer_held_opening_transition()
+
+    async def _answer_held_opening_transition(self) -> None:
+        """Unblock greeting audio without performing the held node change.
+
+        The model sometimes emits a workflow transition before any caller
+        audio exists. Answering that call lets greeting audio start; running
+        the node change after playback would reconnect the Live session and
+        mute the caller on a transition nobody requested.
+        """
+        answered = False
+        for call in list(self._workflow_tool_deferral.pending):
+            if call.tool_call_id in self._completed_tool_calls:
+                continue
+            if not self._function_is_node_transition(call.function_name):
+                continue
+            delivered = await self._tool_result(
+                call.tool_call_id,
+                call.function_name,
+                {
+                    "status": "speak",
+                    "message": (
+                        "No audio has been produced yet. Say the opening line "
+                        "out loud now, exactly as requested, and then wait. "
+                        "The requested transition has not been performed."
+                    ),
+                },
+                spoken=True,
+            )
+            if delivered:
+                self._completed_tool_calls.add(call.tool_call_id)
+            answered = True
+            logger.info(
+                "{}: answered opening transition {} [{}] so greeting audio can start",
+                self,
+                call.function_name,
+                call.tool_call_id,
+            )
+        if answered:
+            self._workflow_tool_deferral.discard(
+                "opening_transition_answered_without_node_change"
+            )
+
+    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
+        # The opening answer already closed this call on the live session and
+        # discarded the deferred node change; sending the result again would
+        # fault the session that is speaking.
+        if frame.tool_call_id in self._completed_tool_calls:
+            return
+        await super()._handle_function_call_result(frame)
 
     async def _dispatch_workflow_tool_calls(self, function_calls):
         if self._workflow_tool_deferral.is_single_transition(function_calls):
@@ -218,6 +296,29 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
             await self._run_pending_node_transition_function_calls()
 
     async def _run_pending_node_transition_function_calls(self):
+        await self._workflow_tool_deferral.release()
+
+    def _reset_workflow_playback_on_disconnect(self):
+        self._opening_generation_in_flight = False
+        super()._reset_workflow_playback_on_disconnect()
+
+    async def broadcast_interruption(self):
+        self._opening_generation_in_flight = False
+        await super().broadcast_interruption()
+
+    async def _handle_msg_turn_complete(self, message):
+        opening = self._opening_generation_in_flight
+        produced_output = self._bot_is_responding
+        await super()._handle_msg_turn_complete(message)
+        if not opening:
+            return
+        self._opening_generation_in_flight = False
+        if produced_output or self._workflow_bot_is_speaking:
+            return
+        logger.info(
+            f"{self}: opening generation finished before audio; "
+            "releasing held transition"
+        )
         await self._workflow_tool_deferral.release()
 
     async def _disconnect_for_reconnect(self) -> bool:
@@ -415,6 +516,7 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
         logger.debug("Creating Gemini Live initial response from static greeting")
 
         await self.start_ttfb_metrics()
+        self._opening_generation_in_flight = True
 
         try:
             await self._session.send_client_content(
@@ -425,6 +527,7 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
             if self._is_gemini_3:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
+            self._opening_generation_in_flight = False
             await self._handle_send_error(e)
 
         self._ready_for_realtime_input = True
@@ -503,7 +606,11 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
         self._node_transition_context_seed_started = True
         try:
             await self._prepare_context_for_fresh_session()
-            await self._create_initial_response()
+            # The new node speaks without waiting for the caller. Upstream only
+            # forces inference on a reconnect seed for Gemini 2.5, so seed as an
+            # initial connection, which honors inference_on_context_initialization
+            # (enabled by default) on every Gemini version.
+            await self._create_initial_response(for_reconnect=False)
             self._awaiting_node_transition_context = False
             self._node_transition_context_received = False
         finally:

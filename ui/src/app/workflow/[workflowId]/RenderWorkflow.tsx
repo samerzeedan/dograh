@@ -17,7 +17,7 @@ import { useNodeSpecs } from "@/components/flow/renderer";
 import { FlowEdge, FlowNode, NodeType } from "@/components/flow/types";
 import { HireExpertNudge } from "@/components/lead-forms/HireExpertNudge";
 import { Button } from '@/components/ui/button';
-import { Sheet, SheetContent } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useOnboarding } from '@/context/OnboardingContext';
 import { UnsavedChangesProvider, useUnsavedChangesContext } from '@/context/UnsavedChangesContext';
@@ -126,15 +126,30 @@ function WorkflowEditor({
     // the canvas included: a URL without a view, or with an unknown one, is
     // rewritten to `?view=canvas`.
     const viewParam = searchParams.get('view');
-    const editorView: EditorView = isEditorView(viewParam) ? viewParam : 'canvas';
-    const setEditorView = useCallback((view: EditorView) => {
+    const [editorView, setEditorViewState] = useState<EditorView>(isEditorView(viewParam) ? viewParam : 'canvas');
+    // Update the address bar without a Next.js navigation. router.replace
+    // refetches this heavy page from the dev server, so every tab click waited
+    // several seconds and stacked more of the same request.
+    const writeViewUrl = useCallback((view: EditorView) => {
         const query = new URLSearchParams(searchParams.toString());
         query.set('view', view);
-        router.replace(`/workflow/${workflowId}?${query.toString()}`, { scroll: false });
-    }, [router, searchParams, workflowId]);
+        window.history.replaceState(window.history.state, '', `/workflow/${workflowId}?${query.toString()}`);
+    }, [searchParams, workflowId]);
+    const setEditorView = useCallback((view: EditorView) => {
+        setEditorViewState(view);
+        writeViewUrl(view);
+    }, [writeViewUrl]);
+    const requestedView = useRef<string | null>(null);
     useEffect(() => {
-        if (!isEditorView(viewParam)) setEditorView('canvas');
-    }, [viewParam, setEditorView]);
+        if (isEditorView(viewParam)) {
+            setEditorViewState(viewParam);
+            requestedView.current = null;
+            return;
+        }
+        if (requestedView.current === 'canvas') return;
+        requestedView.current = 'canvas';
+        writeViewUrl('canvas');
+    }, [viewParam, writeViewUrl]);
     const versionsFetched = useRef(false);
     // The version bookkeeping for settings saves lives below, after the
     // version fetcher it needs; the state hook reaches it through this ref.
@@ -880,6 +895,10 @@ function WorkflowEditor({
 
                     <Sheet open={isTesterSheetOpen} onOpenChange={setIsTesterSheetOpen}>
                         <SheetContent side="right" className="w-full max-w-none p-0 sm:max-w-xl xl:hidden">
+                            <SheetHeader className="sr-only">
+                                <SheetTitle>Test agent</SheetTitle>
+                                <SheetDescription>Try the agent and inspect the conversation.</SheetDescription>
+                            </SheetHeader>
                             <WorkflowTesterPanel
                                 workflowId={workflowId}
                                 initialContextVariables={templateContextVariables}

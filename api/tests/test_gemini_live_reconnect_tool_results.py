@@ -435,7 +435,8 @@ async def test_fresh_transition_session_waits_for_updated_context_before_ready()
     service._process_completed_function_calls = AsyncMock()
     service._drain_pending_tool_results = AsyncMock()
 
-    async def _seed_context():
+    async def _seed_context(*, for_reconnect=False):
+        assert for_reconnect is False
         service._ready_for_realtime_input = True
 
     service._create_initial_response = AsyncMock(side_effect=_seed_context)
@@ -452,7 +453,7 @@ async def test_fresh_transition_session_waits_for_updated_context_before_ready()
     service._process_completed_function_calls.assert_awaited_once_with(
         send_new_results=False
     )
-    service._create_initial_response.assert_awaited_once()
+    service._create_initial_response.assert_awaited_once_with(for_reconnect=False)
     service._drain_pending_tool_results.assert_not_awaited()
     assert service._ready_for_realtime_input is True
     assert service._awaiting_node_transition_context is False
@@ -497,7 +498,7 @@ async def test_node_transition_context_frame_during_disconnect_defers_seed():
     await service._handle_session_ready(fresh_session)
 
     # The deferred seed now runs exactly once, against the fresh session.
-    service._create_initial_response.assert_awaited_once()
+    service._create_initial_response.assert_awaited_once_with(for_reconnect=False)
     assert service._awaiting_node_transition_context is False
 
 

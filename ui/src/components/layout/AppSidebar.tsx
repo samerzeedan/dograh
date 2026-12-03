@@ -234,6 +234,7 @@ export function AppSidebar() {
       >
         <Link
           href={item.url}
+          prefetch={process.env.NODE_ENV === "production"}
           onClick={handleMobileNavClick}
           className={cn("relative", isCollapsed && "justify-center")}
           translate="no"

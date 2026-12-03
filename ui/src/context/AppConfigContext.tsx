@@ -14,6 +14,8 @@ interface AppConfig {
     authProvider: string;
     turnEnabled: boolean;
     forceTurnRelay: boolean;
+    // STUN server reported by the backend; null when STUN is disabled.
+    stunServerUrl: string | null;
     // Public URL when the deployment is reached through a Cloudflare tunnel
     // (host has no public IP); null for a directly-reachable deployment.
     tunnelUrl: string | null;
@@ -40,6 +42,7 @@ const defaultConfig: AppConfig = {
     authProvider: 'local',
     turnEnabled: false,
     forceTurnRelay: false,
+    stunServerUrl: null,
     tunnelUrl: null,
     backendApiEndpoint: null,
     backendStatus: 'unreachable',
@@ -92,6 +95,7 @@ export function AppConfigProvider({ children }: { children: ReactNode }) {
                 authProvider: data.authProvider || 'local',
                 turnEnabled: Boolean(data.turnEnabled),
                 forceTurnRelay: Boolean(data.forceTurnRelay),
+                stunServerUrl: typeof data.stunServerUrl === 'string' ? data.stunServerUrl : null,
                 tunnelUrl: typeof data.tunnelUrl === 'string' ? data.tunnelUrl : null,
                 backendApiEndpoint,
                 backendStatus,

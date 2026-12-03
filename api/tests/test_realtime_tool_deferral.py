@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from loguru import logger
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -450,3 +451,52 @@ async def test_disconnect_resets_shared_playback_state(tools_service):
     assert not service._workflow_tool_deferral.pending
     await service.process_frame(BotStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
     dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("realtime_service", ["gemini", "vertex"], indirect=True)
+async def test_opening_transition_is_held_until_generation_finishes(tools_service):
+    """A lone transition before greeting audio is answered, then discarded."""
+    service, dispatch = tools_service
+    service._bot_is_responding = False
+    service._workflow_bot_is_speaking = False
+    service._workflow_response_open = False
+    service._opening_generation_in_flight = True
+    service.register_function(
+        "menu_or_info_inquiry", AsyncMock(), is_node_transition=True
+    )
+    logs: list[str] = []
+    sink = logger.add(lambda message: logs.append(str(message)), format="{message}")
+    try:
+        await submit(service, ["menu_or_info_inquiry"])
+        dispatch.assert_not_awaited()
+        assert any(
+            "holding opening transition menu_or_info_inquiry" in line
+            for line in logs
+        )
+        # The live session must be answered or Gemini will not start audio.
+        # The node change is discarded: it was not caller intent, and running
+        # it after playback reconnects Live and mutes the caller.
+        assert "call-menu_or_info_inquiry" in service._pending_tool_results
+        assert any(
+            "answered opening transition menu_or_info_inquiry" in line
+            for line in logs
+        )
+        assert not service._workflow_tool_deferral.pending
+        assert any(
+            "opening_transition_answered_without_node_change" in line for line in logs
+        )
+
+        await service._call_event_handler(
+            "on_before_push_frame", LLMFullResponseStartFrame()
+        )
+        dispatch.assert_not_awaited()
+        assert not service._workflow_tool_deferral.pending
+
+        await service.process_frame(BotStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+        task = service._transition_function_call_task
+        if task:
+            await asyncio.wait_for(task, 1)
+        dispatch.assert_not_awaited()
+    finally:
+        logger.remove(sink)

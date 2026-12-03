@@ -4,8 +4,11 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   /* config options here */
   output: 'standalone',
+  // Hide the Next.js "N" development-mode badge.
+  devIndicators: false,
   experimental: {
-    serverSourceMaps: true,
+    // Server source maps make Turbopack recompiles several times slower in dev.
+    serverSourceMaps: false,
   },
   async rewrites() {
     return [
@@ -27,7 +30,7 @@ const nextConfig: NextConfig = {
   skipTrailingSlashRedirect: true,
 };
 
-export default withSentryConfig(nextConfig, {
+const sentryBuildOptions: Parameters<typeof withSentryConfig>[1] = {
   // For all available options, see:
   // https://www.npmjs.com/package/@sentry/webpack-plugin#options
 
@@ -61,4 +64,13 @@ export default withSentryConfig(nextConfig, {
     // https://vercel.com/docs/cron-jobs
     automaticVercelMonitors: true,
   },
-});
+};
+
+// withSentryConfig adds source-map upload plugins, a tunnel rewrite and extra
+// instrumentation to every compile. None of it does anything under `next dev`:
+// instrumentation.ts never initialises Sentry there (NEXT_PUBLIC_NODE_ENV=development),
+// yet the wrapper still slows every on-demand Turbopack compile. Production builds
+// keep it, so source maps are still uploaded and the tunnel route still exists.
+export default process.env.NODE_ENV === "development"
+  ? nextConfig
+  : withSentryConfig(nextConfig, sentryBuildOptions);
